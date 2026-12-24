@@ -1,0 +1,5 @@
+/target
+.DS_Store
+.claude/settings.local.json
+# Cargo.lock is COMMITTED on purpose: this repository ships a binary, and the install command a
+# stranger runs is `cargo install --locked`.

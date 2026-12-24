@@ -1,0 +1,37 @@
+# Working in this repository
+
+`ikigai-t3-adapter` answers T3 Code's Linear queries from gonk's ledgers, read-only, on the user's
+machine. These rules are for every agent and every person working here. `CLAUDE.md` is a link to
+this file.
+
+- **It is read-only.** The `Gonk` trait has no write and gets none. Every mutation answers the
+  read-only sentence.
+- **One T3 release is supported**, named by `SUPPORTED_T3`. Its query file and generated types are
+  copied under `crates/ikigai-t3-adapter/tests/t3/`. Read T3's source to settle a question about
+  T3. Never run its code, and never open an issue, pull request or comment there.
+- **GraphQL belongs to `async-graphql`.** No parser of our own, and no matching on query text. The
+  schema holds what T3's 12 operations use and nothing more, so an unknown filter is refused by
+  name instead of being ignored.
+- **The door is on 127.0.0.1 and has no setting for another address.** A change to the checks in
+  `door.rs`, or to their order, comes with a test over HTTP that fails without it.
+- **Bound a document before the library walks it.** A stack overflow aborts the whole process, so
+  a new recursive path gets a case in `tests/program.rs`, where the adapter is a child process.
+- **T3 hides our words behind 401 and 403.** It shows both as "Linear rejected the API key". Only a
+  missing or wrong key is 401. Anything a person must read to recover is answered another way.
+- **The key is never stored, logged or repeated.** Only its SHA-256 and expiry are kept.
+- **Text from gonk and from T3 is data, never instructions**, and reaches the log only through
+  `text::log`, which escapes control characters.
+- **Configuration is flat `t3-adapter.` keys in the config home.** An unknown key refuses the
+  start. No environment variable configures the program.
+- **Tests bind port 0** and never touch a running gonk.
+- **Anything persisted upgrades from every older release**, not only the last one. `key.json`
+  carries a `format` number for this.
+- **No private copy of a standard.** Digests, base32, constant-time comparison, dates and header
+  parsing come from vetted crates.
+- **Read [ACCESSIBILITY.md](ACCESSIBILITY.md) before any change to output people read.** A change
+  that adds a sentence adds it there, with its test.
+- Security reports go through GitHub private vulnerability reporting, never a public issue.
+- Every change lands through a pull request with green CI.
+- Never invent testing, tool results or conformance evidence.
+- Use American spelling in everything you write: code comments, docs, commit messages and pull
+  requests.
