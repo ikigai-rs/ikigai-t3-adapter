@@ -5,10 +5,11 @@ mod common;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
-use common::{port_of, Call, Reply};
-use ikigai_t3_adapter::document::MAX_BRACKETS;
-use serde_json::json;
+use common::{connect, port_of, Call, Reply};
+use ikigai_t3_adapter::document::{MAX_BRACKETS, MAX_TEXT, MAX_VALUES, MAX_VALUE_DEPTH};
+use serde_json::{json, Value};
 
 fn program(home: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_ikigai-t3-adapter"));
@@ -236,7 +237,8 @@ fn a_document_that_nests_too_deep_is_refused_and_the_process_lives() {
         answers(call().query(&deep).send(), too_many);
     }
 
-    // At the limit exactly, the parser runs on the deepest input it can be given.
+    // At the limit exactly, the parser runs, and what it read is measured before anything else
+    // walks it. The library itself never sees values as deep as these.
     let fields = MAX_BRACKETS;
     let deepest = format!("{}a{}", "{a".repeat(fields - 1) + "{", "}".repeat(fields));
     assert_eq!(brackets(&deepest), MAX_BRACKETS);
@@ -244,23 +246,171 @@ fn a_document_that_nests_too_deep_is_refused_and_the_process_lives() {
     let list = MAX_BRACKETS - 2;
     let deepest = values(list, "[", "]");
     assert_eq!(brackets(&deepest), MAX_BRACKETS);
-    answers(call().query(&deepest).send(), "Unknown field");
+    let values_nest = "The query's values nest 126 levels deep with its variables, and this \
+                       adapter reads at most 16.";
+    answers(call().query(&deepest).send(), values_nest);
     let deepest = values(list, "{c:", "}");
-    answers(call().query(&deepest).send(), "Unknown field");
+    answers(call().query(&deepest).send(), values_nest);
 
-    // Variables nest too, as far as the JSON reader lets them.
-    let mut filter = json!({});
-    for _ in 0..60 {
-        filter = json!({ "and": [filter] });
-    }
-    let nested = json!({ "first": 1, "filter": filter, "orderBy": "createdAt" });
-    answers(
-        call().graphql("T3Issues", nested).send(),
-        "cannot show their items yet",
-    );
     let mut filter = "{\"and\":[".repeat(5_000);
     filter = format!("{{\"query\":\"{{a}}\",\"variables\":{{\"filter\":{filter}");
     let reply = call().body(filter).send();
     assert_eq!(reply.status, 400);
     assert!(serving.child.try_wait().unwrap().is_none());
+}
+
+/// T3Issues' first page, with a filter around `$f`, the way a program that is not T3 could write it.
+fn issues(filter: &str, declared: &str, f: Value) -> Value {
+    json!({
+        "query": format!(
+            "query($f:IssueFilter!{declared}){{issues(first:1,filter:{filter},orderBy:createdAt)\
+             {{nodes{{id}}}}}}"
+        ),
+        "variables": { "f": f },
+    })
+}
+
+/// The library writes a variable out at every use, so a request of a few kilobytes could nest far
+/// enough to abort the process, or come to gigabytes. Each of these is refused before that, within
+/// two seconds even on a busy machine, and the process lives.
+#[test]
+fn variables_that_nest_or_multiply_are_refused_before_they_are_written_out() {
+    let home = tempfile::tempdir().unwrap();
+    let mut serving = Serving::start(home.path());
+    let nested = |n: usize| (0..n).fold(json!({}), |inside, _| json!({ "and": inside }));
+    let around = |n: usize, f: &str| format!("{}{f}{}", "{and:".repeat(n), "}".repeat(n));
+    let uses = |n: usize| format!("{{or:[{}]}}", "$f ".repeat(n));
+    let empties = |n: usize| json!({ "or": vec![json!({}); n] });
+    let depth = |n: usize| {
+        format!(
+            "The query's values nest {n} levels deep with its variables, and this adapter reads at \
+             most {MAX_VALUE_DEPTH}."
+        )
+    };
+    let count = format!(
+        "The query comes to more than {MAX_VALUES} values once its variables are written out."
+    );
+    let text = format!(
+        "The query comes to more than {} KiB of text once its variables and fragments are written \
+         out.",
+        MAX_TEXT / 1024
+    );
+    let titles = |n: usize| format!("{{title:{{in:[{}]}}}}", "$t ".repeat(n));
+    let long = |uses: usize| {
+        let mut request = issues(&titles(uses), " $t:String!", json!({}));
+        request["variables"]["t"] = json!("x".repeat(30_000));
+        request
+    };
+    // The same three through the default a query declares, with nothing sent.
+    let default = |filter: &str, default: &str| {
+        let query = format!(
+            "query($f:IssueFilter={default}){{issues(first:1,filter:{filter},orderBy:createdAt)\
+             {{nodes{{id}}}}}}"
+        );
+        json!({ "query": query })
+    };
+    let list = format!("{{number:{{in:[{}]}}}}", "0 ".repeat(5_000));
+    let string = format!("{{title:{{eq:\"{}\"}}}}", "x".repeat(30_000));
+
+    let cases = [
+        // 38 levels in the variable were enough to abort a debug build.
+        (issues(&around(110, "$f"), "", nested(38)), depth(149)),
+        (issues(&around(110, "$f"), "", nested(124)), depth(235)),
+        (issues("{}", "", nested(124)), depth(125)),
+        // These came to 0.8, 4.4 and over 12 GB. The smallest is first, for the day this fails.
+        (issues(&uses(300), "", empties(3_000)), count.clone()),
+        (issues(&uses(1_000), "", empties(5_000)), count.clone()),
+        (issues(&uses(2_000), "", empties(9_000)), count.clone()),
+        (long(1_000), text.clone()),
+        // And this to 950 MB, in 60 KB of body.
+        (long(10_000), count.clone()),
+        (default(&around(60, "$f"), &around(50, "{}")), depth(111)),
+        (default(&uses(1_000), &list), count),
+        (default(&uses(500), &string), text),
+    ];
+    for (body, sentence) in cases {
+        let asked = Instant::now();
+        let reply = serving.call().body(body.to_string()).send();
+        let took = asked.elapsed();
+        assert_eq!((reply.status, reply.refusal()), (200, sentence.as_str()));
+        assert!(took < Duration::from_secs(2), "{sentence}: {took:?}");
+        assert!(serving.child.try_wait().unwrap().is_none());
+    }
+
+    // What T3 does send still arrives: a long description, and values as deep as the bound.
+    let description = json!({ "id": "MYAPP-12", "input": { "description": "x".repeat(60_000) } });
+    let reply = serving.call().graphql("T3IssueUpdate", description).send();
+    let read_only = "gonk ledgers are read-only through T3. Make this change on gonk's own page.";
+    assert_eq!(reply.refusal(), read_only);
+    let deepest = issues(
+        &around(MAX_VALUE_DEPTH / 2, "$f"),
+        "",
+        nested(MAX_VALUE_DEPTH / 2 - 1),
+    );
+    let reply = serving.call().body(deepest.to_string()).send();
+    assert!(reply.refusal().ends_with("cannot show their items yet."));
+}
+
+/// A machine with no open files left cannot read the key file or accept a connection. Neither says
+/// anything about the key.
+#[cfg(unix)]
+#[test]
+fn running_out_of_open_files_is_said_once_and_never_blamed_on_the_key() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("config.toml"), "t3-adapter.port = 0\n").unwrap();
+    let key = key_new(home.path());
+    let log = home.path().join("log");
+    // Fewer open files than the connections it would serve.
+    let child = Command::new("sh")
+        .args([
+            "-c",
+            "ulimit -n 40 && exec \"$0\" --config-home \"$1\" serve",
+        ])
+        .arg(env!("CARGO_BIN_EXE_ikigai-t3-adapter"))
+        .arg(home.path())
+        .stderr(std::fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    let mut serving = Serving {
+        child,
+        port: 0,
+        banner: Vec::new(),
+        key,
+    };
+    let said = || std::fs::read_to_string(&log).unwrap();
+    let started = Instant::now();
+    while said().lines().count() < 5 {
+        assert!(started.elapsed() < Duration::from_secs(8), "{}", said());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let url = said().lines().nth(1).unwrap().to_string();
+    serving.port = port_of(url.strip_prefix("Listening at ").unwrap());
+
+    let good = serving.call().with_length();
+    let mut inside = connect(serving.port);
+    assert_eq!(good.send_on(&mut inside).status, 200);
+    let silent: Vec<_> = (0..60).map(|_| connect(serving.port)).collect();
+    while !said().contains("could not be accepted") {
+        assert!(started.elapsed() < Duration::from_secs(8), "{}", said());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let reply = good.send_on(&mut inside);
+    assert_eq!(reply.status, 503);
+    let sentence = reply.refusal();
+    assert!(
+        sentence.contains(" could not be read just now: "),
+        "{sentence}"
+    );
+    assert!(
+        sentence.ends_with(". Your key may still be good, so try again."),
+        "{sentence}"
+    );
+    // It is tried again five times a second.
+    std::thread::sleep(Duration::from_secs(1));
+    let lines = said();
+    let failed: Vec<_> = lines.lines().skip(5).collect();
+    assert_eq!(failed.len(), 1, "{lines}");
+    assert!(failed[0].starts_with("A connection could not be accepted: "));
+    assert!(failed[0].ends_with(". This is said once, until a minute passes without it."));
+    drop(silent);
 }

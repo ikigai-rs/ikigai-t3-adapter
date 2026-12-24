@@ -10,7 +10,7 @@
 
 use std::path::{Path, PathBuf};
 
-const PREFIX: &str = "t3-adapter.";
+const NAME: &str = "t3-adapter";
 const PORT: &str = "t3-adapter.port";
 const VIEWER: &str = "t3-adapter.viewer";
 
@@ -56,18 +56,17 @@ fn parse(text: &str) -> Result<Settings, String> {
     let mut port = None;
     let mut viewer = None;
     for line in text.lines().map(str::trim) {
-        if line.starts_with("[t3-adapter") {
-            return Err(format!(
-                "`{line}` is a table, and this program reads flat lines such as `{PORT} = {DEFAULT_PORT}`."
-            ));
-        }
-        if !line.starts_with(PREFIX) {
+        if !is_ours(line) {
             continue;
         }
-        let Some((key, value)) = line.split_once('=') else {
-            return Err(format!("`{line}` is not a `key = value` line."));
+        let flat = |key: &str| key.split('.').all(is_bare) && key.contains('.');
+        let setting = line.split_once('=').map(|(key, value)| (key.trim(), value));
+        let Some((key, value)) = setting.filter(|(key, _)| flat(key)) else {
+            return Err(format!(
+                "`{line}` is not written as this program reads its settings. Write each on a line \
+                 of its own, such as `{PORT} = {DEFAULT_PORT}`."
+            ));
         };
-        let key = key.trim();
         let slot = match key {
             PORT => &mut port,
             VIEWER => &mut viewer,
@@ -86,6 +85,33 @@ fn parse(text: &str) -> Result<Settings, String> {
         port: port.map_or(Ok(DEFAULT_PORT), |v| read_port(&v))?,
         viewer: viewer.map_or(Ok(DEFAULT_VIEWER.to_string()), |v| read_viewer(&v))?,
     })
+}
+
+/// Whether a line sets something of this program's, however it is spelled: TOML also allows spaces
+/// and quotes in a key, a table and an inline table. The file is shared and its other lines need
+/// not be TOML, so a line that is neither TOML nor starts with this program's name is not ours.
+fn is_ours(line: &str) -> bool {
+    let names_us = |toml: &str| {
+        toml.parse::<toml::Table>()
+            .is_ok_and(|table| table.contains_key(NAME))
+    };
+    let start = line.trim_start_matches(['[', ' ', '\t']);
+    let name = start.split(|c: char| !is_bare_character(c)).next();
+    name == Some(NAME)
+        || (line.starts_with('[') && names_us(line))
+        // A quoted key may hold an `=` of its own, so each is tried as the end of the key.
+        || line
+            .match_indices('=')
+            .any(|(at, _)| names_us(&format!("{}= 0", &line[..at])))
+}
+
+fn is_bare(key: &str) -> bool {
+    !key.is_empty() && key.chars().all(is_bare_character)
+}
+
+/// What TOML allows in a key without quotes.
+fn is_bare_character(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '-' || c == '_'
 }
 
 fn one_value(key: &str, value: &str) -> Result<toml::Value, String> {
@@ -123,6 +149,8 @@ mod tests {
     #[test]
     fn other_programs_lines_are_theirs() {
         let text = "gonk.port = 1062\nmount = bare token\n[section]\nx = 1\n\
+                    t3-adapter-old.port = 1\n[t3-adapters]\n\"t3-adapter.x\".port = 1\n\
+                    note = \"t3-adapter.port = 1\"\ngonk.t3-adapter = { a = 1 }\n\
                     t3-adapter.port = 2000 # mine\nt3-adapter.viewer = \"a # b\"\n";
         let settings = parse(text).unwrap();
         assert_eq!(settings.port, 2000);
@@ -140,8 +168,6 @@ mod tests {
     fn a_line_that_would_be_ignored_is_refused_instead() {
         for (line, says) in [
             ("t3-adapter.prot = 2000", "is not a setting"),
-            ("t3-adapter.port 2000", "is not a `key = value` line"),
-            ("[t3-adapter]", "is a table"),
             (
                 "t3-adapter.port = 2000\nt3-adapter.port = 2001",
                 "more than once",
@@ -154,6 +180,38 @@ mod tests {
         ] {
             let refused = parse(line).unwrap_err();
             assert!(refused.contains(says), "{line}: {refused}");
+        }
+    }
+
+    #[test]
+    fn a_setting_spelled_another_way_is_refused() {
+        for line in [
+            "t3-adapter.port 2000",
+            "t3-adapter",
+            "[t3-adapter]",
+            "[ t3-adapter ] # mine",
+            "[[t3-adapter]]",
+            "[t3-adapter.door]",
+            "[ \"t3-adapter\" ]",
+            "['t3-adapter'.door]",
+            "[t3-adapter",
+            "t3-adapter . bind = \"0.0.0.0\"",
+            "t3-adapter .port = 2000",
+            "\"t3-adapter\".bind = \"0.0.0.0\"",
+            "'t3-adapter' . port = 2000",
+            "\"t3\\u002dadapter\".port = 2000",
+            "t3-adapter.\"port\" = 2000",
+            "\"t3-adapter\".\"a=b\" = 1",
+            "t3-adapter = { bind = \"0.0.0.0\" }",
+            "\"t3-adapter\"={port=2000}",
+        ] {
+            assert_eq!(
+                parse(line).unwrap_err(),
+                format!(
+                    "`{line}` is not written as this program reads its settings. Write each on a \
+                     line of its own, such as `t3-adapter.port = 1071`."
+                )
+            );
         }
     }
 }

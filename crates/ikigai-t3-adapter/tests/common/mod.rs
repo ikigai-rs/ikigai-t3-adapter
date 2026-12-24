@@ -104,6 +104,14 @@ pub fn port_of(url: &str) -> u16 {
     rest.strip_suffix("/graphql").unwrap().parse().unwrap()
 }
 
+/// A connection that has said nothing yet.
+pub fn connect(port: u16) -> TcpStream {
+    let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let patience = Some(Duration::from_secs(8));
+    stream.set_read_timeout(patience).unwrap();
+    stream
+}
+
 /// One HTTP request, header by header.
 #[derive(Clone)]
 pub struct Call {
@@ -114,7 +122,8 @@ pub struct Call {
 }
 
 impl Call {
-    /// The headers Node 26's built-in `fetch` sends for T3's POST, no more and no fewer.
+    /// The headers Node 26's built-in `fetch` sends by itself for a POST like T3's. T3 also sets
+    /// its own `accept`, which the door does not read.
     pub fn as_node_sends_it(port: u16, key: &str) -> Call {
         let headers = [
             ("host", format!("127.0.0.1:{port}")),
@@ -176,27 +185,31 @@ impl Call {
         self.body(serde_json::json!({ "query": query }).to_string())
     }
 
-    pub fn send(mut self) -> Reply {
+    pub fn send(self) -> Reply {
+        self.with_length().send_without_length()
+    }
+
+    pub fn with_length(self) -> Call {
         let length = self.body.len().to_string();
-        self = self.with("content-length", &length);
-        self.send_without_length()
+        self.with("content-length", &length)
     }
 
     /// Sends the headers and the body as they stand, for a body with its own framing.
     pub fn send_without_length(self) -> Reply {
+        self.send_on(&mut connect(self.port))
+    }
+
+    /// Sends on a connection that is already open, and leaves it open.
+    pub fn send_on(&self, stream: &mut TcpStream) -> Reply {
         let mut request = format!("{}\r\n", self.line);
         for (name, value) in &self.headers {
             request += &format!("{name}: {value}\r\n");
         }
         request += "\r\n";
-        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(8)))
-            .unwrap();
         stream.write_all(request.as_bytes()).unwrap();
         // The door may answer, and hang up, before it reads a body it does not want.
         let _ = stream.write_all(&self.body);
-        Reply::read(&mut stream)
+        Reply::read(stream)
     }
 }
 

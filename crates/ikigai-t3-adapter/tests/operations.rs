@@ -7,6 +7,7 @@ mod common;
 
 use std::sync::atomic::Ordering;
 
+use async_graphql::Variables;
 use common::generated::Generated;
 use common::operations::Operations;
 use common::{Adapter, FakeGonk};
@@ -96,14 +97,19 @@ fn every_pinned_operation_validates_and_answers_what_this_version_answers() {
 fn t3s_largest_query_is_far_inside_the_bounds() {
     let operations = Operations::pinned();
     let (mut brackets, mut depth, mut selections) = (0, 0, 0);
+    let (mut value_depth, mut values) = (0, 0);
     for name in operations.names() {
         let text = operations.document(name);
-        let size = document::measure(&document::parse(&text).unwrap()).unwrap();
+        let sent = Variables::from_json(variables(name));
+        let size = document::measure(&document::parse(&text, &sent).unwrap(), &sent).unwrap();
         brackets = brackets.max(text.matches(['{', '[', '(']).count());
         depth = depth.max(size.depth);
         selections = selections.max(size.selections);
+        value_depth = value_depth.max(size.value_depth);
+        values = values.max(size.values);
     }
     assert_eq!((brackets, depth, selections), (49, 6, 164));
+    assert_eq!((value_depth, values), (6, 43));
 }
 
 #[test]
@@ -190,4 +196,15 @@ fn a_gonk_that_cannot_answer_is_reported_in_its_own_words() {
     let reply = Adapter::start(gonk).call().send();
     assert_eq!(reply.status, 200);
     assert_eq!(reply.refusal(), "gonk is not running.");
+}
+
+#[test]
+fn a_page_size_linear_would_refuse_is_refused() {
+    let adapter = Adapter::start(FakeGonk::with(&[("my-app", "MYAPP")]));
+    for first in [-1, 0, 251] {
+        let query = format!("{{teams(first:{first}){{nodes{{key}}}}}}");
+        let reply = adapter.call().query(&query).send();
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.refusal(), "`first` must be from 1 to 250.");
+    }
 }

@@ -16,6 +16,8 @@ publish = false
 # Parses, validates and executes the GraphQL. The default features (playgrounds, an email
 # validator, schemas built at run time) are all things this adapter must not have.
 async-graphql = { version = "7.2.1", default-features = false }
+# The type of the values in a parsed query, which async-graphql does not export under its own name.
+async-graphql-value = "7.2.1"
 # Base32 for the key a person pastes, hexadecimal for its stored digest.
 data-encoding = "2.6"
 # The operating system's random number generator, for the key.
@@ -38,6 +40,6 @@ sha2 = "0.10"
 subtle = "2.6"
 # Writes the key file whole or not at all, readable by its owner only from its first byte.
 tempfile = "3"
-tokio = { version = "1", features = ["net", "rt-multi-thread", "time"] }
+tokio = { version = "1", features = ["net", "rt-multi-thread", "sync", "time"] }
 # Reads one configuration value by TOML's own rules.
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }

@@ -12,7 +12,7 @@
 use std::convert::Infallible;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_graphql::Request as GraphQlRequest;
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
@@ -24,7 +24,8 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use jiff::Timestamp;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 
 use crate::document;
 use crate::key::{day, KeyFile, Verdict};
@@ -39,6 +40,19 @@ pub const MAX_BODY: usize = 64 * 1024;
 
 /// How long a request may take to arrive.
 const PATIENCE: Duration = Duration::from_secs(10);
+
+/// The most connections served at once. macOS gives a program 256 open files unless told
+/// otherwise, and each connection is one. This leaves most of them for the key file and gonk, so
+/// connections that say nothing cannot stop a request that is already here. T3's server needs one
+/// for each request it makes at the same time.
+pub const MAX_CONNECTIONS: usize = 64;
+
+/// The most further connections being told that the door is full. One past these is closed without
+/// an answer.
+pub const MAX_TURNED_AWAY: usize = 32;
+
+/// How long a connection being turned away has to send its request.
+const TURNING_AWAY: Duration = Duration::from_secs(1);
 
 const SEC_FETCH_SITE: HeaderName = HeaderName::from_static("sec-fetch-site");
 
@@ -72,31 +86,72 @@ impl Door {
             schema,
             keys,
         });
+        let served = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+        let turned_away = Arc::new(Semaphore::new(MAX_TURNED_AWAY));
+        let mut trouble = Spell::default();
         loop {
             let stream = match self.listener.accept().await {
                 Ok((stream, _)) => stream,
                 Err(e) => {
-                    // Out of file descriptors, most likely: wait for some to close.
-                    log(&format!("A connection could not be accepted: {e}."));
+                    // Out of open files, most likely: wait for some to close.
+                    if trouble.starts(Instant::now()) {
+                        log(&format!(
+                            "A connection could not be accepted: {e}. This is said once, until a \
+                             minute passes without it."
+                        ));
+                    }
                     tokio::time::sleep(Duration::from_millis(200)).await;
                     continue;
                 }
             };
-            let desk = Arc::clone(&desk);
-            tokio::spawn(async move {
-                let service = service_fn(move |request| {
-                    let desk = Arc::clone(&desk);
-                    async move { Ok::<_, Infallible>(desk.answer(request).await) }
+            if let Ok(place) = Arc::clone(&served).try_acquire_owned() {
+                let desk = Arc::clone(&desk);
+                tokio::spawn(async move {
+                    desk.serve(stream).await;
+                    drop(place);
                 });
-                // An error here is a client that went away or did not speak HTTP.
-                let _ = http1::Builder::new()
-                    .timer(TokioTimer::new())
-                    .header_read_timeout(PATIENCE)
-                    .serve_connection(TokioIo::new(stream), service)
-                    .await;
-            });
+            } else if let Ok(place) = Arc::clone(&turned_away).try_acquire_owned() {
+                tokio::spawn(async move {
+                    turn_away(stream).await;
+                    drop(place);
+                });
+            }
         }
     }
+}
+
+/// Something that keeps failing, so that it is logged once and not each time.
+#[derive(Default)]
+struct Spell {
+    last: Option<Instant>,
+}
+
+impl Spell {
+    /// Notes a failure, and says whether it is the first for a minute.
+    fn starts(&mut self, now: Instant) -> bool {
+        let last = self.last.replace(now);
+        last.is_none_or(|last| now.duration_since(last) >= Duration::from_secs(60))
+    }
+}
+
+/// Answers one request with the reason there is no place for it, and hangs up. The request is read
+/// first, because a client may not read an answer that comes before it has asked.
+async fn turn_away(stream: TcpStream) {
+    let service = service_fn(|_| async {
+        Ok::<_, Infallible>(refuse(Refusal(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!(
+                "This adapter has {MAX_CONNECTIONS} connections open, the most it serves at once. \
+                 Try again in a moment."
+            ),
+        )))
+    });
+    let _ = http1::Builder::new()
+        .keep_alive(false)
+        .timer(TokioTimer::new())
+        .header_read_timeout(TURNING_AWAY)
+        .serve_connection(TokioIo::new(stream), service)
+        .await;
 }
 
 /// A request turned away: a status, and a sentence for a person.
@@ -110,6 +165,19 @@ struct Desk {
 }
 
 impl Desk {
+    async fn serve(self: Arc<Self>, stream: TcpStream) {
+        let service = service_fn(|request| {
+            let desk = Arc::clone(&self);
+            async move { Ok::<_, Infallible>(desk.answer(request).await) }
+        });
+        // An error here is a client that went away or did not speak HTTP.
+        let _ = http1::Builder::new()
+            .timer(TokioTimer::new())
+            .header_read_timeout(PATIENCE)
+            .serve_connection(TokioIo::new(stream), service)
+            .await;
+    }
+
     async fn answer(&self, request: Request<Incoming>) -> Response<Full<Bytes>> {
         match self.admit(request).await {
             Ok(request) => {
@@ -148,8 +216,8 @@ impl Desk {
                     "The request is not a GraphQL request in JSON.".to_string(),
                 )
             })?;
-        let document =
-            document::parse(&request.query).map_err(|why| Refusal(StatusCode::OK, why))?;
+        let document = document::parse(&request.query, &request.variables)
+            .map_err(|why| Refusal(StatusCode::OK, why))?;
         request.set_parsed_query(document);
         Ok(request)
     }
@@ -305,4 +373,19 @@ fn json(status: StatusCode, body: Vec<u8>) -> Response<Full<Bytes>> {
     );
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failure_that_repeats_is_one_spell_until_a_quiet_minute() {
+        let mut spell = Spell::default();
+        let start = Instant::now();
+        let told: Vec<bool> = [0, 1, 40, 80, 139, 199, 200]
+            .map(|second| spell.starts(start + Duration::from_secs(second)))
+            .to_vec();
+        assert_eq!(told, [true, false, false, false, false, true, false]);
+    }
 }

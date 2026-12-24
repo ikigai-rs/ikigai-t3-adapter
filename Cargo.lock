@@ -593,6 +593,7 @@ name = "ikigai-t3-adapter"
 version = "0.1.0"
 dependencies = [
  "async-graphql",
+ "async-graphql-value",
  "data-encoding",
  "getrandom",
  "http-body-util",

@@ -24,10 +24,17 @@ does not promise to keep.
 
 ## If T3 says "Linear rejected the API key"
 
-Either the key in T3 is not this program's current one, or T3 no longer reads
-`T3CODE_LINEAR_API_URL` and sent the key to Linear itself. The key opens nothing except this
-program on this machine. In both cases, make a new one with `ikigai-t3-adapter key new` and paste
-it into T3. If a new key is rejected too, T3 is not reaching this program.
+T3 says this for three different things:
+
+- **The key in T3 is not this program's current one.** Make a new one with
+  `ikigai-t3-adapter key new` and paste it into T3.
+- **T3 no longer reads `T3CODE_LINEAR_API_URL`** and sent the key to Linear itself. The key opens
+  nothing except this program on this machine. Replace it all the same.
+- **This program took T3 for a web page and refused it.** That happens if T3's server sends an
+  `Origin`, `Cookie` or `Sec-Fetch-Site` header. Node's own `fetch`, which the
+  supported version uses, sends none of them.
+
+If a new key is rejected too, it is one of the last two, and another key will not help.
 
 ## Commands
 
@@ -49,14 +56,20 @@ with `--config-home`):
 | `t3-adapter.port` | `1071` | The port on `127.0.0.1`. `0` takes any free one. |
 | `t3-adapter.viewer` | `"t3-adapter"` | Who "assigned to me" means in T3. |
 
-An unknown `t3-adapter.` key stops the start. No setting makes the program listen on any address
+Write each on a line of its own, without quotes or spaces in the key. An unknown `t3-adapter.` key,
+or one written another way, stops the start. No setting makes the program listen on any address
 but `127.0.0.1`.
 
 ## What it refuses
 
 Any program or web page on your machine can try a local port. This one answers only a `POST` of
 JSON to `/graphql`, addressed to `127.0.0.1` or `localhost`, with the key, from something that is
-not a browser. It reads at most 64 KiB, and refuses a query that nests or multiplies too far.
+not a browser. It reads at most 64 KiB. It refuses a query that nests too deep, or that grows too
+large once its fragments and variables are written out where they are used.
+
+It serves 64 connections at once and tells the next client that it is full. A connection that says
+nothing is closed after 10 seconds.
+
 Every change T3 asks for is refused: ledgers are read-only here.
 
 The key itself is not stored. `t3-adapter/key.json` in the config home, readable by you alone,

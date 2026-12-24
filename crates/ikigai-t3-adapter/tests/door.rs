@@ -2,11 +2,13 @@
 
 mod common;
 
+use std::io::{ErrorKind, Read};
 use std::net::{TcpStream, UdpSocket};
 use std::sync::atomic::Ordering;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use common::{Adapter, Call, FakeGonk, Reply};
+use common::{connect, Adapter, Call, FakeGonk, Reply};
+use ikigai_t3_adapter::door::{MAX_CONNECTIONS, MAX_TURNED_AWAY};
 use ikigai_t3_adapter::key::LIFETIME;
 use jiff::{SignedDuration, Timestamp};
 
@@ -184,6 +186,66 @@ fn a_key_file_that_is_gone_is_not_called_a_wrong_key() {
     std::fs::remove_file(adapter.keys.path()).unwrap();
     let sentence = "There is no key yet. Run `ikigai-t3-adapter key new`.";
     refused(adapter.call().send(), 503, sentence);
+}
+
+#[test]
+fn a_key_file_that_cannot_be_read_just_now_does_not_send_anyone_to_replace_it() {
+    let adapter = adapter();
+    let path = adapter.keys.path();
+    std::fs::remove_file(path).unwrap();
+    std::fs::create_dir(path).unwrap();
+    let reply = adapter.call().send();
+    assert_eq!(reply.status, 503);
+    let says = format!(
+        "The key file {} could not be read just now: ",
+        path.display()
+    );
+    assert!(reply.refusal().starts_with(&says), "{}", reply.refusal());
+    assert!(reply
+        .refusal()
+        .ends_with(". Your key may still be good, so try again."));
+}
+
+/// Connections that say nothing need no key, so any program on the machine can open them.
+#[test]
+fn a_full_door_says_so_and_still_answers_who_is_inside() {
+    let adapter = adapter();
+    let good = adapter.call().with_length();
+    let mut inside = connect(adapter.port);
+    served(good.send_on(&mut inside));
+    let silent = |count| -> Vec<TcpStream> { (0..count).map(|_| connect(adapter.port)).collect() };
+
+    let filling = silent(MAX_CONNECTIONS - 1);
+    let full = "This adapter has 64 connections open, the most it serves at once. Try again in a \
+                moment.";
+    let mut next = connect(adapter.port);
+    let reply = good.send_on(&mut next);
+    assert_eq!(reply.header("connection"), Some("close"));
+    refused(reply, 503, full);
+    assert_eq!(next.read(&mut [0]).unwrap(), 0, "and hangs up");
+    served(good.send_on(&mut inside));
+
+    // Many more: those past the ones being told are closed at once, and those being told soon are.
+    let started = Instant::now();
+    let mut more = silent(300);
+    let closed = |stream: &mut TcpStream| match stream.read(&mut [0]) {
+        Ok(0) => true,
+        Err(e) if e.kind() == ErrorKind::ConnectionReset => true,
+        other => panic!("{other:?}"),
+    };
+    assert!(more[MAX_TURNED_AWAY..].iter_mut().all(closed));
+    assert!(started.elapsed() < Duration::from_millis(900));
+    served(good.send_on(&mut inside));
+    assert!(more[..MAX_TURNED_AWAY].iter_mut().all(closed));
+    assert!(started.elapsed() < Duration::from_secs(3));
+
+    // When they leave, there is room.
+    drop(filling);
+    let left = Instant::now();
+    while good.clone().send().status == 503 {
+        assert!(left.elapsed() < Duration::from_secs(5));
+    }
+    served(good.send());
 }
 
 #[test]

@@ -14,8 +14,11 @@ this file.
   name instead of being ignored.
 - **The door is on 127.0.0.1 and has no setting for another address.** A change to the checks in
   `door.rs`, or to their order, comes with a test over HTTP that fails without it.
-- **Bound a document before the library walks it.** A stack overflow aborts the whole process, so
-  a new recursive path gets a case in `tests/program.rs`, where the adapter is a child process.
+- **Bound a request before the library walks it**, as the library will see it: with every fragment
+  and variable written out where it is used. A stack overflow aborts the whole process, so a new
+  recursive path gets a case in `tests/program.rs`, where the adapter is a child process.
+- **Never send a person to `key new` for something a new key cannot fix**, such as a file that could
+  not be read just now.
 - **T3 hides our words behind 401 and 403.** It shows both as "Linear rejected the API key". Only a
   missing or wrong key is 401. Anything a person must read to recover is answered another way.
 - **The key is never stored, logged or repeated.** Only its SHA-256 and expiry are kept.

@@ -91,7 +91,7 @@ impl KeyFile {
             .decode(record.sha256.as_bytes())
             .ok()
             .filter(|digest| digest.len() == 32)
-            .ok_or_else(|| self.unreadable("its digest is damaged"))?;
+            .ok_or_else(|| self.damaged("its digest is damaged"))?;
         let same: bool = Sha256::digest(presented).as_slice().ct_eq(&stored).into();
         Ok(match (same, now < record.expires) {
             (false, _) => Verdict::Wrong,
@@ -110,17 +110,24 @@ impl KeyFile {
             std::io::ErrorKind::NotFound => {
                 "There is no key yet. Run `ikigai-t3-adapter key new`.".to_string()
             }
-            _ => self.unreadable(&e.to_string()),
+            std::io::ErrorKind::InvalidData => self.damaged("it is not text"),
+            // A new key would not cure this, so the sentence does not send anyone to make one.
+            _ => format!(
+                "The key file {} could not be read just now: {e}. Your key may still be good, so \
+                 try again.",
+                self.path.display()
+            ),
         })?;
         let record: Record =
-            serde_json::from_str(&text).map_err(|e| self.unreadable(&e.to_string()))?;
+            serde_json::from_str(&text).map_err(|e| self.damaged(&e.to_string()))?;
         if record.format != FORMAT {
-            return Err(self.unreadable("another version of this program wrote it"));
+            return Err(self.damaged("another version of this program wrote it"));
         }
         Ok(record)
     }
 
-    fn unreadable(&self, why: &str) -> String {
+    /// The file was read and is no use. A new key replaces it.
+    fn damaged(&self, why: &str) -> String {
         format!(
             "The key file {} cannot be used: {why}. Run `ikigai-t3-adapter key new` to replace it.",
             self.path.display()
@@ -196,5 +203,21 @@ mod tests {
             assert!(refused.contains(says), "{refused}");
             assert!(refused.contains("key new"), "{refused}");
         }
+        std::fs::write(file.path(), [0xff]).unwrap();
+        assert!(file.expires().unwrap_err().contains("it is not text"));
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_does_not_condemn_the_key() {
+        let (_home, file) = scratch();
+        // A directory in its place fails to read, as a machine out of file handles would.
+        std::fs::create_dir_all(file.path()).unwrap();
+        let refused = file.check(b"x", Timestamp::now()).unwrap_err();
+        assert!(
+            refused.contains("could not be read just now: "),
+            "{refused}"
+        );
+        assert!(refused.ends_with(". Your key may still be good, so try again."));
+        assert!(!refused.contains("key new"), "{refused}");
     }
 }
