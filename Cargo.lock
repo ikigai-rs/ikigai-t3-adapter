@@ -888,6 +888,7 @@ dependencies = [
  "ikigai-quic",
  "jiff",
  "mime",
+ "quinn",
  "serde",
  "serde_json",
  "sha2",

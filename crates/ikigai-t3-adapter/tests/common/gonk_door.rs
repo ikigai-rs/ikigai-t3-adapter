@@ -132,6 +132,43 @@ impl GonkDoor {
         }
     }
 
+    /// Puts a door in this one's place, with its certificate, that lets everybody in and lets
+    /// nobody ask anything.
+    pub fn allow_no_call(&mut self) -> NoCall {
+        self.stop();
+        let mut tls = ikigai_quic::https_server_tls(&self.server).unwrap();
+        // The newest first: a call in an older version has a limit of its own.
+        tls.alpn_protocols = (7..=11)
+            .rev()
+            .map(|n| format!("ikigai/{n}").into())
+            .collect();
+        let tls = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
+        let mut config = quinn::ServerConfig::with_crypto(Arc::new(tls));
+        let mut transport = quinn::TransportConfig::default();
+        transport.max_concurrent_bidi_streams(0u32.into());
+        // Without this the connection counts as idle after a while, and that ends the wait.
+        transport.keep_alive_interval(Some(Duration::from_millis(100)));
+        config.transport_config(Arc::new(transport));
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _inside = runtime.enter();
+        let endpoint = quinn::Endpoint::server(config, self.address).unwrap();
+        let opened = Arc::new(AtomicUsize::new(0));
+        let (door, count) = (endpoint.clone(), Arc::clone(&opened));
+        runtime.spawn(async move {
+            let mut held = Vec::new();
+            while let Some(connecting) = door.accept().await {
+                held.push(connecting.await.unwrap());
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        drop(_inside);
+        NoCall {
+            opened,
+            endpoint,
+            runtime,
+        }
+    }
+
     /// Writes the folder `ikigai-gonk client add` would, and gives back where it is.
     pub fn enroll(&self, home: &Path) -> CertificateFiles {
         write_bundle(home, &self.client, &self.server.cert_pem)
@@ -140,6 +177,25 @@ impl GonkDoor {
     /// The settings that lead to this door.
     pub fn settings(&self) -> String {
         format!("t3-adapter.gonk = \"{}\"\n", self.address)
+    }
+}
+
+pub struct NoCall {
+    opened: Arc<AtomicUsize>,
+    endpoint: quinn::Endpoint,
+    runtime: tokio::runtime::Runtime,
+}
+
+impl NoCall {
+    pub fn opened(&self) -> usize {
+        self.opened.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for NoCall {
+    fn drop(&mut self) {
+        self.endpoint.close(0u32.into(), b"");
+        self.runtime.block_on(self.endpoint.wait_idle());
     }
 }
 

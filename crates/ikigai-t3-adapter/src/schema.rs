@@ -29,7 +29,7 @@ pub const READ_ONLY: &str =
 const MAX_TEAMS: usize = 250;
 
 /// The most reads of gonk at once. Each holds a thread until it ends, even when nobody waits for it
-/// any more. gonk itself answers 16 at once on a connection.
+/// any more. `quic` counts its connections by the same number. gonk itself answers 16 at once on a connection.
 pub const MAX_READS: usize = 4;
 
 /// How long T3 waits for gonk, a place among the [`MAX_READS`] included. It is longer than

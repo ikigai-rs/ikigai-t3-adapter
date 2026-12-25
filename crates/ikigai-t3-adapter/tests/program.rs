@@ -11,6 +11,7 @@ use common::gonk_door::{write_bundle, Answer, GonkDoor};
 use common::program::{configure, key_new, listening, program, run, text, Serving, LAST};
 use common::{connect, Call, Reply};
 use ikigai_t3_adapter::document::{MAX_BRACKETS, MAX_TEXT, MAX_VALUES, MAX_VALUE_DEPTH};
+use ikigai_t3_adapter::quic::READ_LIMIT;
 use serde_json::{json, Value};
 
 /// A certificate for a gonk that is not there.
@@ -334,8 +335,9 @@ fn codes_that_go_missing_while_it_runs_are_not_given_again() {
     serving.gonk.says(Answer::ledgers(&["my-app", "app"]));
     let sentence = format!(
         "The codes file {} no longer says that APP is the code of `my-app`, which it said before. \
-         Nothing was written. Bring the file back. If you start this program again without it, \
-         ledgers may get other codes, and T3 may show one ledger for another.",
+         Nothing was written. Bring the file back. If it is back already, start this program \
+         again. Without the file, ledgers may get other codes, and T3 may show one ledger for \
+         another.",
         codes.display()
     );
     let reply = serving.call().send();
@@ -399,6 +401,27 @@ fn it_starts_without_gonk_and_finds_it_later() {
     serving.gonk.start();
     let reply = serving.call().send();
     assert_eq!(reply.body["data"]["teams"]["nodes"][0]["key"], "MYAPP");
+}
+
+/// It is let in and may ask nothing. No limit of the connection's own ends that wait.
+#[test]
+fn a_gonk_that_allows_no_call_holds_up_neither_the_start_nor_t3() {
+    let home = tempfile::tempdir().unwrap();
+    let mut gonk = GonkDoor::open(Answer::ledgers(&["my-app"]));
+    let _closed = gonk.allow_no_call();
+    let started = Instant::now();
+    let serving = Serving::over(home.path(), gonk);
+    let silent = format!(
+        "gonk did not answer at {}. Check that it is running there, then try again.",
+        serving.gonk.address
+    );
+    assert_eq!(
+        serving.banner[4],
+        format!("{silent} T3's next query tries again.")
+    );
+    assert_eq!(serving.call().send().refusal(), silent);
+    let took = started.elapsed();
+    assert!(took < READ_LIMIT * 2 + Duration::from_secs(4), "{took:?}");
 }
 
 #[test]

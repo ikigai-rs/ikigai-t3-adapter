@@ -98,7 +98,8 @@ first. So each ledger gets a code the first time it is seen: `my-app` becomes `M
 
 The codes are in `t3-adapter/codes.toml` in the config home, and nowhere else. Keep a copy with your
 other settings. The file may be a link to one you keep somewhere else, and stays a link. Several
-config homes may link to one file on the same machine.
+config homes may link to one file on the same machine. A `.lock` file appears beside the file itself,
+so for a link, beside its target. It is empty and need not be kept.
 
 **If the file is lost**, bring a copy back before you start the program again. Without it every
 ledger gets a new code. A code you set is gone, and another ledger may get it. T3 remembers a
@@ -106,6 +107,8 @@ project's ledger by its code, so it may then show one ledger for another.
 
 - While `serve` runs, it notices that the file is gone or has lost a code. T3 is told so, and
   nothing is written until the file is back.
+- If `serve` was started without the file, stop it before you bring the file back, and start it again
+  after.
 - When `serve` starts, it cannot tell a lost file from a first start. It says that there is no codes
   file, and goes on. A link to a file that is not there stops the start.
 
@@ -176,13 +179,14 @@ It accepts only the gonk whose certificate is in the folder. If gonk gets a new 
 It keeps no copy of what gonk said and opens a new connection for each of T3's queries, so a changed
 grant shows at the next one, wider or narrower.
 
-It gives gonk 10 seconds for a whole read, connecting included, and stops receiving once an answer
-is over 1 MiB. Two limits are not this program's to set, and apply only to a gonk that misbehaves:
+It gives gonk 10 seconds for a whole read, 5 of them to connect, and stops receiving once an answer
+is over 1 MiB. At most four connections are open at once. Two things can still happen with a gonk that
+misbehaves:
 
-- If gonk closes the connection just after opening it, one more try to connect may add 5 seconds. T3
-  is answered after 15 seconds in any case.
 - gonk sends an answer in parts of at most 256 KiB. One that sent it as a single part could make this
-  program take in up to 64 MiB before it refuses.
+  program take in up to 64 MiB before it refuses, for each of four reads at once: about 600 MB in all.
+- One that lets this program in and never lets it ask anything keeps that connection open. T3 is
+  still told after 10 seconds, but after four of these every query fails until gonk is restarted.
 
 The key itself is not stored. `t3-adapter/key.json` in the config home, readable by you alone,
 holds its SHA-256 and its expiry.

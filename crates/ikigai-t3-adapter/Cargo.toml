@@ -52,3 +52,5 @@ toml = { version = "1", default-features = false, features = ["display", "parse"
 # The stand-in for gonk streams an answer that never ends.
 async-trait = "0.1"
 futures-util = { version = "0.3", default-features = false }
+# A door that lets a client in and allows no call, which `ikigai-quic`'s own server cannot be.
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }

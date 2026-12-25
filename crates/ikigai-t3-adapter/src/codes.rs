@@ -277,9 +277,9 @@ impl CodeFile {
         if let Some((ledger, code)) = seen.iter().find(|(l, code)| codes.get(*l) != Some(code)) {
             return Err(format!(
                 "The codes file {} no longer says that {code} is the code of `{ledger}`, which it \
-                 said before. Nothing was written. Bring the file back. If you start this program \
-                 again without it, ledgers may get other codes, and T3 may show one ledger for \
-                 another.",
+                 said before. Nothing was written. Bring the file back. If it is back already, start \
+                 this program again. Without the file, ledgers may get other codes, and T3 may show \
+                 one ledger for another.",
                 self.path.display()
             ));
         }
@@ -737,6 +737,15 @@ mod tests {
         }
         std::fs::write(file.path(), &good).unwrap();
         assert_eq!(settle(&file, &["my-app"]).shown["my-app"], "MYAPP");
+        // Started without the file, and the old one brought back too late: only a new start helps.
+        std::fs::remove_file(file.path()).unwrap();
+        let started = CodeFile::in_home(home.path());
+        assert_eq!(settle(&started, &["my-app", "new"]).new.len(), 2);
+        std::fs::write(file.path(), &good).unwrap();
+        let refused = started.load().unwrap_err();
+        let says = "If it is back already, start this program again.";
+        assert!(refused.contains(says), "{refused}");
+        assert_eq!(CodeFile::in_home(home.path()).load().unwrap().len(), 2);
         // One that starts has nothing to compare with.
         std::fs::remove_file(file.path()).unwrap();
         let started = CodeFile::in_home(home.path());

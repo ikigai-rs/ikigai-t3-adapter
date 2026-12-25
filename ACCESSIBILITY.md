@@ -62,7 +62,7 @@ What T3 Code receives, and shows as the detail of a failure, one sentence each:
 | An answer from gonk that is too large | gonk's answer is larger than 1024 KiB, the most this adapter reads. | `tests/quic.rs`, exact |
 | An answer from gonk that this version cannot read | gonk's list of ledgers cannot be read: it is in format 2. This version of ikigai-t3-adapter may be too old for that gonk. | `tests/quic.rs`, exact except the reason |
 | gonk is too slow for all who ask | gonk did not list its ledgers within 15 seconds. Try again in a moment. | `tests/operations.rs`, exact |
-| A codes file that is gone, or has lost a code, while it runs | The codes file, its path, "no longer says that APP is the code of `my-app`, which it said before", and: Nothing was written. Bring the file back. If you start this program again without it, ledgers may get other codes, and T3 may show one ledger for another. | `tests/program.rs`, exact |
+| A codes file that is gone, or has lost a code, while it runs | The codes file, its path, "no longer says that APP is the code of `my-app`, which it said before", and: Nothing was written. Bring the file back. If it is back already, start this program again. Without the file, ledgers may get other codes, and T3 may show one ledger for another. | `tests/program.rs`, exact |
 | A certificate that is missing, or a codes file that cannot be used, while it runs | The terminal's sentence, below | as below |
 | This program failed | Reading the ledgers from gonk failed. The answer could not be written as JSON. | none |
 

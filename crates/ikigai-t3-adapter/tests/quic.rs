@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use common::gonk_door::{write_bundle, Answer, GonkDoor};
 use ikigai_t3_adapter::gonk::{GonkError, Inventory};
 use ikigai_t3_adapter::quic::{QuicGonk, MAX_ANSWER, READ_LIMIT};
+use ikigai_t3_adapter::schema::MAX_READS;
 
 struct Scene {
     door: GonkDoor,
@@ -100,6 +101,37 @@ fn a_gonk_that_says_nothing_is_not_waited_for() {
     assert!(asked.elapsed() < READ_LIMIT);
 }
 
+#[test]
+fn a_slow_gonk_has_the_whole_limit_to_begin() {
+    let limit = Duration::from_secs(3);
+    let slow = Answer::Silence(limit * 6 / 10);
+    assert_eq!(scene_within(slow, limit).gonk.names(), names(&[]));
+}
+
+/// A read that never ends is given up, and its connection is counted until it does end.
+#[test]
+fn reads_that_never_end_do_not_pile_up() {
+    let mut scene = scene_within(Answer::ledgers(&["my-app"]), Duration::from_secs(1));
+    let closed = scene.door.allow_no_call();
+    std::thread::scope(|threads| {
+        for _ in 0..MAX_READS * 2 {
+            threads.spawn(|| {
+                let asked = Instant::now();
+                assert!(refusal(&scene.gonk).starts_with("gonk did not answer at "));
+                assert!(asked.elapsed() < Duration::from_millis(1500));
+            });
+        }
+    });
+    assert_eq!(closed.opened(), MAX_READS);
+    // A gonk that is started again answers them, and the places are free.
+    drop(closed);
+    scene.door.start();
+    let started = Instant::now();
+    while scene.gonk.names() != names(&["my-app"]) {
+        assert!(started.elapsed() < Duration::from_secs(20));
+    }
+}
+
 /// gonk gives a connection what the grant held when it was opened.
 #[test]
 fn each_read_is_on_a_connection_of_its_own() {
@@ -126,10 +158,19 @@ fn an_answer_that_never_ends_is_not_taken_in() {
 fn an_answer_that_drips_in_is_held_to_the_same_limit() {
     let limit = Duration::from_secs(2);
     let scene = scene_within(Answer::Endless(1, Duration::from_millis(50)), limit);
-    let asked = Instant::now();
-    assert!(refusal(&scene.gonk).starts_with("gonk did not answer at "));
-    assert!(asked.elapsed() <= limit, "{:?}", asked.elapsed());
+    std::thread::scope(|threads| {
+        for _ in 0..MAX_READS {
+            threads.spawn(|| {
+                let asked = Instant::now();
+                assert!(refusal(&scene.gonk).starts_with("gonk did not answer at "));
+                assert!(asked.elapsed() < limit * 5 / 4, "{:?}", asked.elapsed());
+            });
+        }
+    });
     assert!(scene.door.sent.load(Ordering::SeqCst) > 5);
+    // They gave their places back.
+    scene.door.says(Answer::ledgers(&["my-app"]));
+    assert_eq!(scene.gonk.names(), names(&["my-app"]));
 }
 
 #[test]

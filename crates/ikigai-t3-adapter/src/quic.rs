@@ -7,16 +7,20 @@ use std::fmt::Display;
 use std::io::{ErrorKind, Read};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ikigai_core::{ArgRef, Capability, Error, Iri, Request, Verb};
 use ikigai_quic::{Identity, QuicResolver};
 use serde::Deserialize;
+use tokio::sync::Semaphore;
 
 use crate::gonk::{GonkError, Inventory};
+use crate::schema::MAX_READS;
 use crate::text::brief;
 
-/// How long one read of gonk may take, connecting included. T3 v0.1.17 sets no limit of its own
+/// How long one read of gonk may take, connecting and the wait for a place included. T3 v0.1.17 sets no limit of its own
 /// on a call (`LinearApi.ts`, lines 245 to 263), so the first to give up there is Node's `fetch`,
 /// after 300 seconds without an answer.
 pub const READ_LIMIT: Duration = Duration::from_secs(10);
@@ -119,10 +123,13 @@ fn others_can_open(_: &std::fs::File) -> std::io::Result<bool> {
 /// gonk gives an open connection no more than it had when it was opened, so a ledger added to the
 /// grant would not show on one that was kept. A new one also finds a gonk that was restarted, and
 /// certificates that were replaced.
+#[derive(Clone)]
 pub struct QuicGonk {
     address: SocketAddr,
     files: CertificateFiles,
     limit: Duration,
+    /// One for each connection that may be open.
+    places: Arc<Semaphore>,
 }
 
 impl QuicGonk {
@@ -136,21 +143,58 @@ impl QuicGonk {
             address,
             files,
             limit,
+            places: Arc::new(Semaphore::new(MAX_READS)),
         }
     }
 
-    /// Reads one resource as JSON. This is the only place a request to gonk is made, and it is a
-    /// read.
-    fn source(&self, iri: &str) -> Result<Vec<u8>, GonkError> {
+    /// Reads one resource as JSON.
+    ///
+    /// `ikigai-quic` can limit each wait for a part of the answer, but not the whole, and not the
+    /// wait for gonk to allow a call at all. So the read has a thread of its own, and the limit is
+    /// how long that is waited for. The thread keeps its place until its connection is closed, so
+    /// reads that never end cannot pile up.
+    fn source(&self, iri: &'static str) -> Result<Vec<u8>, GonkError> {
         let until = Instant::now() + self.limit;
+        let place = loop {
+            match Arc::clone(&self.places).try_acquire_owned() {
+                Ok(place) => break place,
+                Err(_) if Instant::now() >= until => return Err(self.silent()),
+                Err(_) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        };
+        let (tell, told) = mpsc::channel();
+        let gonk = self.clone();
+        std::thread::spawn(move || {
+            let _place = place;
+            match gonk.connect() {
+                // Told before the connection is dropped, because closing it takes about 80 ms.
+                Ok(connection) => {
+                    let connection = connection.with_call_timeout(Some(left(until)));
+                    let _ = tell.send(gonk.ask(&connection, iri, until));
+                }
+                Err(why) => {
+                    let _ = tell.send(Err(why));
+                }
+            }
+        });
+        told.recv_timeout(left(until)).unwrap_or_else(|e| match e {
+            RecvTimeoutError::Timeout => Err(self.silent()),
+            RecvTimeoutError::Disconnected => {
+                Err(GonkError("Reading the ledgers from gonk failed.".into()))
+            }
+        })
+    }
+
+    /// This is the only place a request to gonk is made, and it is a read.
+    fn ask(
+        &self,
+        connection: &QuicResolver,
+        iri: &str,
+        until: Instant,
+    ) -> Result<Vec<u8>, GonkError> {
         let iri = Iri::parse(iri).map_err(|e| self.answered(&e))?;
         let request = Request::new(Verb::Source, iri)
             .with_arg("as", ArgRef::Inline(b"application/json".to_vec()));
-        let connection = self.connect()?;
-        // `ikigai-quic` limits each wait for a part of the answer, and not the whole. So a wait is
-        // half of what is left, and none is begun that could end too late.
-        let wait = until.saturating_duration_since(Instant::now()) / 2;
-        let connection = connection.with_call_timeout(Some(wait));
         // Asking with every authority is asking with what gonk granted the certificate: gonk
         // answers under the narrower of the two.
         let mut answer = connection
@@ -159,9 +203,6 @@ impl QuicGonk {
         let mut bytes = Vec::new();
         let mut part = vec![0; 64 * 1024];
         loop {
-            if Instant::now() + wait > until {
-                return Err(self.silent());
-            }
             match answer.read(&mut part) {
                 Ok(0) => return Ok(bytes),
                 Ok(length) => bytes.extend_from_slice(&part[..length]),
@@ -174,6 +215,10 @@ impl QuicGonk {
                     "gonk's answer is larger than {} KiB, the most this adapter reads.",
                     MAX_ANSWER / 1024
                 )));
+            }
+            if Instant::now() >= until {
+                // Nobody waits any more, so an answer that drips in gives its place back.
+                return Err(self.silent());
             }
         }
     }
@@ -242,6 +287,10 @@ impl QuicGonk {
             reason(e)
         ))
     }
+}
+
+fn left(until: Instant) -> Duration {
+    until.saturating_duration_since(Instant::now())
 }
 
 /// Somebody else's sentence, to stand inside one of ours.

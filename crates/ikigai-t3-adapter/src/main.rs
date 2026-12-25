@@ -120,7 +120,7 @@ fn serve(home: Option<PathBuf>) -> Result<(), String> {
         .map_err(|e| format!("The program could not start its threads: {e}."))?;
     let door = runtime.block_on(Door::open(settings.port))?;
     introduce(&settings, &certificate, &codes);
-    // Not inside `block_on`: it blocks, and gonk's client may not be dropped on an async thread.
+    // Not inside `block_on`, because it blocks.
     match ledgers.start()? {
         Ok(plan) => describe(&plan),
         Err(why) => log(&format!("{} T3's next query tries again.", why.0)),
