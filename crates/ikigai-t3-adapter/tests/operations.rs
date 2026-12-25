@@ -1,0 +1,210 @@
+//! T3's 12 operations against the adapter's schema, over HTTP, as T3 sends them.
+//!
+//! A document or a variable that does not validate is answered with the library's own message, so
+//! the exact sentences below also prove that all 12 validate.
+
+mod common;
+
+use std::sync::atomic::Ordering;
+
+use async_graphql::Variables;
+use common::generated::Generated;
+use common::operations::Operations;
+use common::{Adapter, FakeGonk};
+use ikigai_t3_adapter::document;
+use ikigai_t3_adapter::gonk::{GonkError, Team};
+use serde_json::{json, Value};
+
+const NOT_BUILT: &str =
+    "This version of ikigai-t3-adapter lists ledgers only. It cannot show their items yet.";
+const READ_ONLY: &str =
+    "gonk ledgers are read-only through T3. Make this change on gonk's own page.";
+
+/// Variables as T3's `LinearIssueTracker.ts` builds them, with every field it can send.
+fn variables(operation: &str) -> Value {
+    match operation {
+        "T3Viewer" => json!({}),
+        "T3Issues" => json!({
+            "first": 50,
+            "after": null,
+            "orderBy": "updatedAt",
+            "filter": {
+                "team": { "key": { "eq": "MYAPP" } },
+                "assignee": { "displayName": { "eq": "robin" } },
+                "creator": { "displayName": { "eq": "robin" } },
+                "subscribers": { "some": { "displayName": { "eq": "robin" } } },
+                "state": { "type": { "nin": ["completed", "canceled", "duplicate"] } },
+                "and": [
+                    { "assignee": { "displayName": { "eq": "robin" } } },
+                    { "labels": { "some": { "name": { "eq": "bug" } } } },
+                ],
+                "or": [
+                    { "title": { "containsIgnoreCase": "12" } },
+                    { "description": { "containsIgnoreCase": "12" } },
+                    { "number": { "eq": 12 } },
+                ],
+            },
+        }),
+        "T3Issue" => json!({ "id": "MYAPP-12", "comments": 50 }),
+        "T3Comments" => json!({ "id": "MYAPP-12", "first": 50, "after": "cursor" }),
+        "T3Team" => json!({ "key": "MYAPP" }),
+        "T3IssueReactions" | "T3CommentReactions" | "T3ReactionDelete" => json!({ "id": "x" }),
+        "T3IssueCreate" => json!({ "input": {
+            "teamId": "my-app", "title": "t", "description": "d",
+            "labelIds": ["label:bug"], "assigneeId": "author:robin",
+        } }),
+        "T3IssueUpdate" => json!({ "id": "MYAPP-12", "input": {
+            "title": "t", "description": "d", "labelIds": [], "assigneeId": null,
+            "stateId": "gonk-closed",
+        } }),
+        "T3CommentCreate" => json!({ "input": { "issueId": "x", "body": "b" } }),
+        "T3ReactionCreate" => {
+            json!({ "input": { "issueId": null, "commentId": "x", "emoji": "e" } })
+        }
+        other => panic!("{other} has no variables here"),
+    }
+}
+
+#[test]
+fn every_pinned_operation_validates_and_answers_what_this_version_answers() {
+    let adapter = Adapter::start(FakeGonk::with(&[("my-app", "MYAPP")]));
+    let operations = Operations::pinned();
+    let mut mutations = 0;
+    for name in operations.names() {
+        let reply = adapter.call().graphql(name, variables(name)).send();
+        assert_eq!(reply.status, 200, "{name}");
+        if name == "T3Viewer" {
+            assert!(reply.body.get("errors").is_none(), "{}", reply.body);
+        } else if operations.is_mutation(name) {
+            mutations += 1;
+            assert_eq!(reply.refusal(), READ_ONLY, "{name}");
+        } else {
+            let errors = reply.body["errors"].as_array().unwrap();
+            assert!(!errors.is_empty(), "{name}");
+            for error in errors {
+                assert_eq!(error["message"], NOT_BUILT, "{name}");
+            }
+            assert!(reply.body["data"].is_null(), "{name}");
+        }
+    }
+    assert_eq!(mutations, 5);
+    // T3Viewer read the ledgers once. Nothing else reached gonk.
+    assert_eq!(adapter.gonk.asked.load(Ordering::SeqCst), 1);
+}
+
+/// The bounds on a document leave T3's own queries room. `document.rs` states these numbers.
+#[test]
+fn t3s_largest_query_is_far_inside_the_bounds() {
+    let operations = Operations::pinned();
+    let (mut brackets, mut depth, mut selections) = (0, 0, 0);
+    let (mut value_depth, mut values) = (0, 0);
+    for name in operations.names() {
+        let text = operations.document(name);
+        let sent = Variables::from_json(variables(name));
+        let size = document::measure(&document::parse(&text, &sent).unwrap(), &sent).unwrap();
+        brackets = brackets.max(text.matches(['{', '[', '(']).count());
+        depth = depth.max(size.depth);
+        selections = selections.max(size.selections);
+        value_depth = value_depth.max(size.value_depth);
+        values = values.max(size.values);
+    }
+    assert_eq!((brackets, depth, selections), (49, 6, 164));
+    assert_eq!((value_depth, values), (6, 43));
+}
+
+#[test]
+fn a_filter_the_adapter_does_not_know_is_refused_by_name() {
+    let adapter = Adapter::start(FakeGonk::with(&[]));
+    let mut unknown = variables("T3Issues");
+    unknown["filter"]["priority"] = json!({ "eq": 1 });
+    let reply = adapter.call().graphql("T3Issues", unknown).send();
+    assert_eq!(reply.status, 200);
+    assert!(reply.refusal().contains("priority"), "{}", reply.refusal());
+}
+
+#[test]
+fn the_viewers_answer_is_what_t3_decodes() {
+    let adapter = Adapter::start(FakeGonk::with(&[("my-app", "MYAPP"), ("default", "DEF")]));
+    let reply = adapter.call().send();
+    assert_eq!(reply.status, 200);
+    assert_eq!(
+        reply.body,
+        json!({ "data": {
+            "viewer": {
+                "id": "author:robin", "name": "robin", "displayName": "robin",
+                "email": "", "avatarUrl": null,
+            },
+            "organization": { "urlKey": "gonk" },
+            "teams": { "nodes": [
+                { "id": "default", "key": "DEF", "name": "default" },
+                { "id": "my-app", "key": "MYAPP", "name": "my-app" },
+            ] },
+        } })
+    );
+    let generated = Generated::pinned();
+    generated.check("T3Viewer", &reply.body["data"]).unwrap();
+
+    // The check itself refuses an answer T3 could not decode.
+    let spoiled = |change: fn(&mut Value), says: &str| {
+        let mut data = reply.body["data"].clone();
+        change(&mut data);
+        let refused = generated.check("T3Viewer", &data).unwrap_err();
+        assert!(refused.contains(says), "{refused}");
+    };
+    spoiled(
+        |d| d["viewer"]["email"] = Value::Null,
+        "viewer.email is null",
+    );
+    spoiled(
+        |d| d["viewer"]["avatarUrl"] = json!(1),
+        "viewer.avatarUrl is 1",
+    );
+    spoiled(
+        |d| d["teams"]["nodes"][1]["key"] = json!(7),
+        "teams.nodes[1].key is 7",
+    );
+    spoiled(
+        |d| d["teams"]["nodes"] = json!({}),
+        "teams.nodes is {}, not a list",
+    );
+    spoiled(
+        |d| drop(d["organization"].as_object_mut().unwrap().remove("urlKey")),
+        "organization.urlKey is missing",
+    );
+    spoiled(
+        |d| d["viewer"]["extra"] = json!(1),
+        "viewer.extra was not asked for",
+    );
+}
+
+#[test]
+fn past_250_ledgers_t3_gets_the_first_250_by_code() {
+    let names: Vec<String> = (0..260).rev().map(|n| format!("l{n:03}")).collect();
+    let teams: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), n.as_str())).collect();
+    let adapter = Adapter::start(FakeGonk::with(&teams));
+    let reply = adapter.call().send();
+    let nodes = reply.body["data"]["teams"]["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 250);
+    assert_eq!(nodes[0]["name"], "l000");
+    assert_eq!(nodes[249]["name"], "l249");
+}
+
+#[test]
+fn a_gonk_that_cannot_answer_is_reported_in_its_own_words() {
+    let mut gonk = FakeGonk::with(&[]);
+    gonk.teams = Err::<Vec<Team>, _>(GonkError("gonk is not running.".to_string()));
+    let reply = Adapter::start(gonk).call().send();
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.refusal(), "gonk is not running.");
+}
+
+#[test]
+fn a_page_size_linear_would_refuse_is_refused() {
+    let adapter = Adapter::start(FakeGonk::with(&[("my-app", "MYAPP")]));
+    for first in [-1, 0, 251] {
+        let query = format!("{{teams(first:{first}){{nodes{{key}}}}}}");
+        let reply = adapter.call().query(&query).send();
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.refusal(), "`first` must be from 1 to 250.");
+    }
+}

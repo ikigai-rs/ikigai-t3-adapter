@@ -1,0 +1,45 @@
+[package]
+name = "ikigai-t3-adapter"
+description = "Shows gonk ledgers in T3 Code's Issues panel, read-only, by answering T3's Linear queries on this machine."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords = ["ikigai", "gonk", "t3code", "graphql", "issues"]
+categories = ["command-line-utilities"]
+# It ships as a signed binary from a release, never from crates.io.
+publish = false
+
+[dependencies]
+# Parses, validates and executes the GraphQL. The default features (playgrounds, an email
+# validator, schemas built at run time) are all things this adapter must not have.
+async-graphql = { version = "7.2.1", default-features = false }
+# The type of the values in a parsed query, which async-graphql does not export under its own name.
+async-graphql-value = "7.2.1"
+# Base32 for the key a person pastes, hexadecimal for its stored digest.
+data-encoding = "2.6"
+# The operating system's random number generator, for the key.
+getrandom = "0.4"
+# The HTTP/1.1 server: hyper itself, its tokio glue, and the body size limit.
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+# Where the ikigai config home is: one rule, spelled once for every ikigai program.
+ikigai-core = "0.5.15"
+# The key's expiry: a timestamp, its arithmetic and its date.
+jiff = { version = "0.2.18", default-features = false, features = ["std", "serde"] }
+# Reads the Content-Type header.
+mime = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The digest the key is stored as.
+sha2 = "0.10"
+# Compares digests in constant time.
+subtle = "2.6"
+# Writes the key file whole or not at all, readable by its owner only from its first byte.
+tempfile = "3"
+tokio = { version = "1", features = ["net", "rt-multi-thread", "sync", "time"] }
+# Reads one configuration value by TOML's own rules.
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
