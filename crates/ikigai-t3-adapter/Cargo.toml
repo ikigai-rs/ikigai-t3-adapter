@@ -28,6 +28,9 @@ hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 # Where the ikigai config home is: one rule, spelled once for every ikigai program.
 ikigai-core = "0.5.15"
+# The connection to gonk: QUIC, with this program's certificate and gonk's pinned one. 0.8 speaks
+# the wire version gonk does.
+ikigai-quic = "0.8.0"
 # The key's expiry: a timestamp, its arithmetic and its date.
 jiff = { version = "0.2.18", default-features = false, features = ["std", "serde"] }
 # Reads the Content-Type header.
@@ -38,8 +41,9 @@ serde_json = "1"
 sha2 = "0.10"
 # Compares digests in constant time.
 subtle = "2.6"
-# Writes the key file whole or not at all, readable by its owner only from its first byte.
+# Writes the key file and the codes file whole or not at all, readable by their owner only from the
+# first byte.
 tempfile = "3"
 tokio = { version = "1", features = ["net", "rt-multi-thread", "sync", "time"] }
-# Reads one configuration value by TOML's own rules.
-toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
+# Reads one configuration value by TOML's own rules, and reads and writes the ledger codes.
+toml = { version = "1", default-features = false, features = ["display", "parse", "serde", "std"] }

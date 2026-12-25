@@ -23,6 +23,25 @@ pub fn plain(text: &str) -> String {
     out
 }
 
+/// The most characters of somebody else's text that go into a sentence of ours.
+const BRIEF: usize = 300;
+
+/// [`plain`], cut short: an error from outside may be any length.
+///
+/// ```
+/// use ikigai_t3_adapter::text::brief;
+/// assert_eq!(brief("no\n"), "no\\n");
+/// assert_eq!(brief(&"x".repeat(1000)).chars().count(), 301);
+/// ```
+pub fn brief(text: &str) -> String {
+    let mut start = plain(&text.chars().take(BRIEF + 1).collect::<String>());
+    if let Some((end, _)) = start.char_indices().nth(BRIEF) {
+        start.truncate(end);
+        start.push('…');
+    }
+    start
+}
+
 /// Unicode's bidirectional controls, and the two separators terminals may treat as line breaks.
 fn reorders(c: char) -> bool {
     matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')

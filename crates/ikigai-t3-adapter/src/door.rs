@@ -29,7 +29,7 @@ use tokio::sync::Semaphore;
 
 use crate::document;
 use crate::key::{day, KeyFile, Verdict};
-use crate::schema::AdapterSchema;
+use crate::schema::{answer, AdapterSchema};
 use crate::text::log;
 
 /// The one path that answers.
@@ -137,7 +137,11 @@ impl Spell {
 /// Answers one request with the reason there is no place for it, and hangs up. The request is read
 /// first, because a client may not read an answer that comes before it has asked.
 async fn turn_away(stream: TcpStream) {
-    let service = service_fn(|_| async {
+    let service = service_fn(|request: Request<Incoming>| async {
+        // Its body too: closing on what was not read resets the connection, and the client may lose
+        // the answer.
+        let body = Limited::new(request.into_body(), MAX_BODY).collect();
+        let _ = tokio::time::timeout(TURNING_AWAY, body).await;
         Ok::<_, Infallible>(refuse(Refusal(
             StatusCode::SERVICE_UNAVAILABLE,
             format!(
@@ -168,7 +172,7 @@ impl Desk {
     async fn serve(self: Arc<Self>, stream: TcpStream) {
         let service = service_fn(|request| {
             let desk = Arc::clone(&self);
-            async move { Ok::<_, Infallible>(desk.answer(request).await) }
+            async move { Ok::<_, Infallible>(desk.reply(request).await) }
         });
         // An error here is a client that went away or did not speak HTTP.
         let _ = http1::Builder::new()
@@ -178,10 +182,10 @@ impl Desk {
             .await;
     }
 
-    async fn answer(&self, request: Request<Incoming>) -> Response<Full<Bytes>> {
+    async fn reply(&self, request: Request<Incoming>) -> Response<Full<Bytes>> {
         match self.admit(request).await {
             Ok(request) => {
-                let mut answer = self.schema.execute(request).await;
+                let mut answer = answer(&self.schema, request).await;
                 // The library keeps the root fields that worked and leaves the failed one out.
                 // Every field T3 asks for is needed, so half an answer would only fail to decode
                 // there, and hide the sentence that says why.

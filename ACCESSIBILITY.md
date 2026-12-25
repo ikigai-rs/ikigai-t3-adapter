@@ -21,7 +21,7 @@ Adapted from the [ACCESSIBILITY.md template](https://github.com/mgifford/ACCESSI
 | Target | WCAG 2.2 Level AA, for any page or terminal that presents this output |
 | Status | Evaluation in progress. No conformance claim. |
 | Last reviewed | 2026-12-24 |
-| Next review | when the program connects to gonk and shows a ledger's items |
+| Next review | when the program shows a ledger's items |
 
 ## Commitment
 
@@ -54,16 +54,38 @@ What T3 Code receives, and shows as the detail of a failure, one sentence each:
 | A change to a ledger | gonk ledgers are read-only through T3. Make this change on gonk's own page. | `tests/operations.rs`, exact |
 | A read this version lacks | This version of ikigai-t3-adapter lists ledgers only. It cannot show their items yet. | `tests/operations.rs`, exact |
 | A page size out of range | `first` must be from 1 to 250. | `tests/operations.rs`, exact |
-| gonk could not answer | This version of ikigai-t3-adapter cannot connect to gonk yet. | `tests/program.rs`, exact |
+| gonk did not answer | gonk did not answer at 127.0.0.1:1062. Check that it is running there, then try again. | `tests/quic.rs`, exact |
+| gonk could not be reached | gonk could not be reached at 127.0.0.1:1062, the reason, and: Check that it is running there, and that it was restarted after `ikigai-gonk client add`. | `tests/quic.rs`, exact except the reason |
+| gonk refused this program | gonk at 127.0.0.1:1062 refused this adapter, gonk's reason, and: On gonk's machine, `ikigai-gonk client list` shows what its certificate may read. | `tests/quic.rs`, exact except the reason |
+| gonk answered with another error | gonk at 127.0.0.1:1062 answered with an error, and gonk's reason | none |
+| An answer from gonk that is too large | gonk's answer is larger than 1024 KiB, the most this adapter reads. | `tests/quic.rs`, exact |
+| An answer from gonk that this version cannot read | gonk's list of ledgers cannot be read: it is in format 2. This version of ikigai-t3-adapter may be too old for that gonk. | `tests/quic.rs`, exact except the reason |
+| gonk is too slow for all who ask | gonk did not list its ledgers within 15 seconds. Try again in a moment. | `tests/operations.rs`, exact |
+| A certificate that is missing, or a codes file that cannot be used, while it runs | The terminal's sentence, below | as below |
 | This program failed | Reading the ledgers from gonk failed. The answer could not be written as JSON. | none |
 
 What the terminal shows, all of it on standard error except the key, `--help` and `--version`:
 
 | Kind | Example | Test |
 |---|---|---|
-| The start: version, address, what to set for T3, the key's expiry, what is missing | Listening at http://127.0.0.1:1071/graphql | `tests/program.rs`, exact except the dates |
+| The start: version and supported T3, address, what to set for T3, the key's expiry | Listening at http://127.0.0.1:1071/graphql | `tests/program.rs`, exact except the dates |
+| The start and `check`: which gonk and which certificate | gonk is at 127.0.0.1:1062. The certificate is /home/robin/.config/ikigai/t3-adapter/gonk/client.crt, with the fingerprint, and its 64 hexadecimal digits | `tests/program.rs`, exact |
+| The start and `check`: a ledger that is shown, or that there is none | T3 shows the ledger `my-app` as MYAPP. | `tests/program.rs`, exact |
+| The start without gonk | A sentence about gonk from the table above, and: T3's next query tries again. | `tests/program.rs`, in part |
+| A ledger whose name makes no code | `2026` is not shown: its name makes no code, because a code starts with a letter. Give it one with `ikigai-t3-adapter code set 2026 <CODE>`. | `src/codes.rs` and `tests/program.rs`, exact |
+| Ledgers whose names make the same code | `my-app` and `my_app` are not shown: their names make the same code, MYAPP. Give one of them another with `ikigai-t3-adapter code set my-app <CODE>`. | `src/codes.rs` and `tests/program.rs`, exact |
+| A ledger whose code belongs to another | `myapp` is not shown: its name makes the code MYAPP, which belongs to `my-app`. Give it another with `ikigai-t3-adapter code set myapp <CODE>`. | `src/codes.rs`, exact |
+| A ledger name this version does not know | gonk lists a ledger named `x;y`, which is not shown: this version of ikigai-t3-adapter does not know such a name. | `tests/program.rs`, exact |
+| `code set`: done, or done before | T3 shows the ledger `my_app` as APP from its next query on. | `tests/program.rs`, exact |
+| `code set`: refused | `my-app` has the code MYAPP, and a code is never changed: an issue key such as MYAPP-12 may be written down somewhere. | `src/codes.rs` and `tests/program.rs`, exact |
+| `code set`: gonk could not be asked | A sentence about gonk from the table above, and: No code was set, because one is given only to a ledger gonk lists. | none |
+| A codes file that cannot be used | The codes file, its path, "cannot be used", the reason, and: It was left as it is. Correct it or bring back a copy. Without it, a ledger may get another code than the one in T3's issue keys. | `tests/program.rs`, exact |
+| A codes file that could not be read just now, could not be written, or is being written | The codes file, its path, "could not be read just now", the system's reason, and: It was left as it is, so try again. | `src/codes.rs`, in part |
+| A certificate file that is missing | There is no /home/robin/.config/ikigai/t3-adapter/gonk/client.crt, which this program needs to sign in to gonk. On gonk's machine, run `ikigai-gonk client add t3-adapter --ledger <ledger>=read` and restart gonk. Then copy the folder it made to /home/robin/.config/ikigai/t3-adapter/gonk. | `tests/quic.rs`, exact |
+| A private key others can open | Other people on this machine can open the private key /home/robin/.config/ikigai/t3-adapter/gonk/client.key. Make it yours alone with `chmod 600`. | `tests/quic.rs`, exact |
+| Certificates that do not fit together | The certificate in one folder cannot be used with gonk's in another file, and the reason | `tests/quic.rs`, exact except the reason |
 | A new key, and what to do with it | This is the only time the key is shown. Paste it into T3's Linear key field. | `tests/program.rs`, in part |
-| A setting that is refused | `t3-adapter.bind` is not a setting of this program, which reads t3-adapter.port and t3-adapter.viewer. | `tests/program.rs` and `src/config.rs`, in part |
+| A setting that is refused | `t3-adapter.bind` is not a setting of this program, which reads t3-adapter.port, t3-adapter.viewer, t3-adapter.gonk, t3-adapter.cert-dir and t3-adapter.server-cert. | `tests/program.rs` and `src/config.rs`, in part |
 | A command that is not known, with the usage text | `start` is not a command. | `tests/program.rs`, exact |
 | A port that could not be opened | 127.0.0.1:1071 could not be opened, and the system's reason | `tests/program.rs`, in part |
 | A setting written another way | `[t3-adapter]` is not written as this program reads its settings. Write each on a line of its own, such as `t3-adapter.port = 1071`. | `src/config.rs`, exact |
@@ -97,8 +119,8 @@ No conformance claim. The output has been tested for its words, and not with ass
 | Check | Result | Evidence |
 |---|---|---|
 | Refusals over HTTP are the exact sentences above | Pass | `cargo test --test door --test operations`, for the rows marked exact |
-| Terminal text is the sentences above | Pass | `cargo test --test program`, for the parts the table names |
-| Outside text cannot send control characters to the terminal | Pass | the documentation test on `plain` in `src/text.rs` |
+| Terminal text is the sentences above | Pass | `cargo test --lib --test program --test quic`, for the parts the table names |
+| Outside text cannot send control characters to the terminal | Pass | the documentation test on `plain` in `src/text.rs`; `cargo test --test quic what_gonk_returns` for gonk's words |
 | No meaning carried by color | Pass | the program emits no color or style codes: `grep -rn '\\x1b\|\\u{1b}' crates/*/src` finds only the example in `text.rs` that escapes one |
 | Terminal text read by a screen reader | Blocked | no screen-reader session has been run |
 | Sentences heard in T3 Code's panel with a screen reader | Blocked | T3 Code has not been run against this program yet |
@@ -109,6 +131,8 @@ No conformance claim. The output has been tested for its words, and not with ass
 
 - A sentence for a missing or wrong key, or for a caller taken for a web page, is replaced by T3's
   "Linear rejected the API key". The README says what that can mean and what to do.
+- The certificate's fingerprint is 64 characters, which a screen reader spells out. It is the last
+  thing in its sentence, so it can be skipped.
 - The key is 59 characters and is meant to be copied, not read. Piping `key new` to a clipboard
   command avoids selecting it in a terminal.
 
@@ -139,6 +163,8 @@ read.
 - 2026-12-24: first version, for the local door, the key and the first query.
 - 2026-12-24: sentences for a full door, a key file that could not be read, values that nest or
   multiply, and settings written another way; three sentences that were missing.
+- 2026-12-24: sentences for the connection to gonk, its certificate, the ledgers' codes, and the
+  `check` and `code set` commands.
 
 ## References
 

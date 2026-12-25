@@ -28,7 +28,12 @@ this file.
   start. No environment variable configures the program.
 - **Tests bind port 0** and never touch a running gonk.
 - **Anything persisted upgrades from every older release**, not only the last one. `key.json`
-  carries a `format` number for this.
+  and `codes.toml` carry a `format` number for this.
+- **A code in `codes.toml` is never changed, removed or given to another ledger**, and a read of gonk
+  that failed never writes the file.
+- **gonk is only read**, with the enrolled certificate and never through the owner's socket. After a
+  change to `quic.rs`, `ledgers.rs` or `codes.rs`, run the real-gonk test by name:
+  `cargo test --test real_gonk -- --ignored`. It needs a released `ikigai-gonk` on the `PATH`.
 - **No private copy of a standard.** Digests, base32, constant-time comparison, dates and header
   parsing come from vetted crates.
 - **Read [ACCESSIBILITY.md](ACCESSIBILITY.md) before any change to output people read.** A change

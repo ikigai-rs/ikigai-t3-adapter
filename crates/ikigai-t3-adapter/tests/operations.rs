@@ -6,6 +6,7 @@
 mod common;
 
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use async_graphql::Variables;
 use common::generated::Generated;
@@ -13,6 +14,7 @@ use common::operations::Operations;
 use common::{Adapter, FakeGonk};
 use ikigai_t3_adapter::document;
 use ikigai_t3_adapter::gonk::{GonkError, Team};
+use ikigai_t3_adapter::schema::MAX_READS;
 use serde_json::{json, Value};
 
 const NOT_BUILT: &str =
@@ -207,4 +209,70 @@ fn a_page_size_linear_would_refuse_is_refused() {
         assert_eq!(reply.status, 200);
         assert_eq!(reply.refusal(), "`first` must be from 1 to 250.");
     }
+}
+
+#[test]
+fn a_request_that_names_teams_many_times_reads_gonk_once() {
+    let adapter = Adapter::start(FakeGonk::with(&[("my-app", "MYAPP")]));
+    let aliases: String = (0..40)
+        .map(|n| format!("a{n}:teams(first:5){{nodes{{key}}}} "))
+        .collect();
+    let reply = adapter.call().query(&format!("{{{aliases}}}")).send();
+    assert!(reply.body.get("errors").is_none(), "{}", reply.body);
+    assert_eq!(reply.body["data"]["a0"]["nodes"][0]["key"], "MYAPP");
+    assert_eq!(reply.body["data"]["a39"]["nodes"][0]["key"], "MYAPP");
+    assert_eq!(adapter.gonk.asked.load(Ordering::SeqCst), 1);
+    // And the next request reads it again.
+    adapter.call().send();
+    assert_eq!(adapter.gonk.asked.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn a_slow_gonk_keeps_few_threads_and_no_other_answer_waiting() {
+    let mut gonk = FakeGonk::with(&[("my-app", "MYAPP")]);
+    gonk.takes = Duration::from_millis(400);
+    let adapter = Adapter::start(gonk);
+    let calls: Vec<_> = (0..12)
+        .map(|_| {
+            let call = adapter.call();
+            std::thread::spawn(move || call.send())
+        })
+        .collect();
+    while adapter.gonk.reading.load(Ordering::SeqCst) < MAX_READS {
+        std::thread::yield_now();
+    }
+    let asked = Instant::now();
+    let reply = adapter.call().query("{viewer{id}}").send();
+    assert_eq!(reply.body["data"]["viewer"]["id"], "author:robin");
+    assert!(asked.elapsed() < Duration::from_millis(300));
+    for call in calls {
+        let reply = call.join().unwrap();
+        assert_eq!(reply.body["data"]["teams"]["nodes"][0]["key"], "MYAPP");
+    }
+    assert_eq!(adapter.gonk.most.load(Ordering::SeqCst), MAX_READS);
+}
+
+#[test]
+fn t3_is_told_in_time_when_a_read_does_not_end() {
+    let mut gonk = FakeGonk::with(&[("my-app", "MYAPP")]);
+    gonk.takes = Duration::from_secs(4);
+    gonk.patience = Duration::from_secs(1);
+    let adapter = Adapter::start(gonk);
+    let asked = Instant::now();
+    // More than can read at once: those that wait for a place are told too.
+    let calls: Vec<_> = (0..=MAX_READS)
+        .map(|_| {
+            let call = adapter.call();
+            std::thread::spawn(move || call.send())
+        })
+        .collect();
+    for call in calls {
+        let reply = call.join().unwrap();
+        assert_eq!(reply.status, 200);
+        let sentence = "gonk did not list its ledgers within 1 seconds. Try again in a moment.";
+        assert_eq!(reply.refusal(), sentence);
+    }
+    assert!(asked.elapsed() < Duration::from_secs(3));
+    // Reads nobody waits for any more still count, so they cannot pile up.
+    assert_eq!(adapter.gonk.asked.load(Ordering::SeqCst), MAX_READS);
 }

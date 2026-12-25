@@ -5,14 +5,16 @@
 //! not built, and the mutations say the ledger is read-only.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_graphql::{
-    scalar, ComplexObject, Context, EmptySubscription, Enum, Error, InputObject, Object, Result,
-    Schema, SimpleObject, ID,
+    scalar, ComplexObject, Context, EmptySubscription, Enum, Error, InputObject, Object, Request,
+    Response, Result, Schema, SimpleObject, ID,
 };
 use serde::{Deserialize, Serialize};
+use tokio::sync::{OnceCell, Semaphore};
 
-use crate::gonk::{Gonk, Team as GonkTeam};
+use crate::gonk::{Gonk, GonkError, Team as GonkTeam};
 use crate::text::log;
 
 /// Answers a query whose reads are the next steps of this program.
@@ -26,18 +28,80 @@ pub const READ_ONLY: &str =
 /// The most ledgers one answer lists, which is also the most T3 asks for.
 const MAX_TEAMS: usize = 250;
 
+/// The most reads of gonk at once. Each holds a thread until it ends, even when nobody waits for it
+/// any more. gonk itself answers 16 at once on a connection.
+pub const MAX_READS: usize = 4;
+
+/// How long T3 waits for gonk, a place among the [`MAX_READS`] included. It is longer than
+/// `quic::READ_LIMIT`, so that a read that ran out of time gives its own reason, and much shorter
+/// than the 300 seconds T3 waits.
+pub const PATIENCE: Duration = Duration::from_secs(15);
+
 pub type AdapterSchema = Schema<Query, Mutation, EmptySubscription>;
 
 /// What the resolvers read.
 struct Reads {
     gonk: Arc<dyn Gonk>,
+    places: Arc<Semaphore>,
+    patience: Duration,
     viewer: String,
+}
+
+impl Reads {
+    /// Lists the ledgers, on a thread that may block.
+    async fn teams(&self) -> Result<Vec<GonkTeam>, GonkError> {
+        let read = async {
+            let place = Arc::clone(&self.places).acquire_owned().await;
+            let gonk = Arc::clone(&self.gonk);
+            tokio::task::spawn_blocking(move || {
+                // The place is given back when the read ends, not when T3 stops waiting.
+                let _place = place;
+                gonk.teams()
+            })
+            .await
+        };
+        match tokio::time::timeout(self.patience, read).await {
+            Ok(Ok(teams)) => teams,
+            Ok(Err(_)) => Err(GonkError(
+                "Reading the ledgers from gonk failed.".to_string(),
+            )),
+            Err(_) => Err(GonkError(format!(
+                "gonk did not list its ledgers within {} seconds. Try again in a moment.",
+                self.patience.as_secs()
+            ))),
+        }
+    }
+}
+
+/// What one request has read. A request may name `teams` many times, and gonk is asked once.
+#[derive(Default)]
+struct Once {
+    teams: OnceCell<Result<Vec<GonkTeam>, GonkError>>,
+}
+
+/// Answers one request.
+pub async fn answer(schema: &AdapterSchema, request: Request) -> Response {
+    schema.execute(request.data(Once::default())).await
 }
 
 /// The schema over a gonk. `viewer` is the name T3 shows for the signed-in person.
 pub fn schema(gonk: Arc<dyn Gonk>, viewer: String) -> AdapterSchema {
+    schema_with_patience(gonk, viewer, PATIENCE)
+}
+
+/// [`schema`] with another [`PATIENCE`], for a test that cannot wait that long.
+pub fn schema_with_patience(
+    gonk: Arc<dyn Gonk>,
+    viewer: String,
+    patience: Duration,
+) -> AdapterSchema {
     Schema::build(Query, Mutation, EmptySubscription)
-        .data(Reads { gonk, viewer })
+        .data(Reads {
+            gonk,
+            places: Arc::new(Semaphore::new(MAX_READS)),
+            patience,
+            viewer,
+        })
         .disable_introspection()
         .finish()
 }
@@ -77,12 +141,10 @@ impl Query {
             .ok()
             .filter(|n| (1..=MAX_TEAMS).contains(n))
             .ok_or_else(|| Error::new(format!("`first` must be from 1 to {MAX_TEAMS}.")))?;
-        let gonk = Arc::clone(&ctx.data::<Reads>()?.gonk);
-        // The read blocks: gonk's client is not async.
-        let mut teams = tokio::task::spawn_blocking(move || gonk.teams())
-            .await
-            .map_err(|_| Error::new("Reading the ledgers from gonk failed."))?
-            .map_err(|e| Error::new(e.0))?;
+        let reads = ctx.data::<Reads>()?;
+        let once = ctx.data::<Once>()?;
+        let read = once.teams.get_or_init(|| reads.teams()).await;
+        let mut teams = read.clone().map_err(|e| Error::new(e.0))?;
         teams.sort_by(|a, b| a.code.cmp(&b.code));
         if teams.len() > first {
             let left_out: Vec<&str> = teams[first..].iter().map(|t| t.ledger.as_str()).collect();

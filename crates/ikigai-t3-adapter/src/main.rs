@@ -7,9 +7,13 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use ikigai_t3_adapter::codes::{read_code, CodeFile, Plan, Set};
+use ikigai_t3_adapter::config::Settings;
 use ikigai_t3_adapter::door::Door;
-use ikigai_t3_adapter::gonk::{NotConnected, NOT_CONNECTED};
+use ikigai_t3_adapter::gonk::Inventory;
 use ikigai_t3_adapter::key::{day, KeyFile};
+use ikigai_t3_adapter::ledgers::Ledgers;
+use ikigai_t3_adapter::quic::{Certificate, CertificateFiles, QuicGonk};
 use ikigai_t3_adapter::text::log;
 use ikigai_t3_adapter::{config, schema, SUPPORTED_T3};
 use jiff::Timestamp;
@@ -19,7 +23,11 @@ Shows gonk ledgers in T3 Code's Issues panel, read-only.
 
 Usage:
   ikigai-t3-adapter serve      Answer T3 on 127.0.0.1 until stopped.
+  ikigai-t3-adapter check      Say which gonk, certificate, ledgers and codes serve would use.
   ikigai-t3-adapter key new    Make a new key for T3 and print it once. Any earlier key stops working.
+  ikigai-t3-adapter code set <ledger> <CODE>
+                               Give a ledger the code T3 shows for it, such as APP in APP-12. A
+                               ledger keeps its code for good.
   ikigai-t3-adapter --help     Print this text.
   ikigai-t3-adapter --version  Print the version.
 
@@ -29,7 +37,9 @@ Option:
 
 enum Command {
     Serve,
+    Check,
     KeyNew,
+    CodeSet { ledger: String, code: String },
     Help,
     Version,
 }
@@ -45,7 +55,9 @@ fn main() -> ExitCode {
     };
     let done = match command {
         Command::Serve => serve(home),
+        Command::Check => check(home),
         Command::KeyNew => key_new(home),
+        Command::CodeSet { ledger, code } => code_set(home, &ledger, &code),
         Command::Help => print(USAGE),
         Command::Version => print(&format!(
             "ikigai-t3-adapter {}, for T3 Code {SUPPORTED_T3}\n",
@@ -77,7 +89,17 @@ fn arguments(
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
     let command = match words.as_slice() {
         ["serve"] => Command::Serve,
+        ["check"] => Command::Check,
         ["key", "new"] => Command::KeyNew,
+        ["code", "set", ledger, code] => Command::CodeSet {
+            ledger: ledger.to_string(),
+            code: code.to_string(),
+        },
+        ["code", "set", ..] => {
+            return Err(
+                "`code set` needs a ledger and a code, as in `code set my-app APP`.".to_string(),
+            )
+        }
         ["--help" | "-h" | "help"] => Command::Help,
         ["--version" | "-V"] => Command::Version,
         [] => return Err("Say what to do.".to_string()),
@@ -91,32 +113,112 @@ fn serve(home: Option<PathBuf>) -> Result<(), String> {
     let settings = config::load(&home)?;
     let keys = KeyFile::in_home(&home);
     let expires = keys.expires()?;
+    let (gonk, certificate) = gonk(&settings)?;
+    let ledgers = Ledgers::new(gonk, CodeFile::in_home(&home));
     let runtime = tokio::runtime::Runtime::new()
         .map_err(|e| format!("The program could not start its threads: {e}."))?;
-    runtime.block_on(async {
-        let door = Door::open(settings.port).await?;
-        log(&format!(
-            "ikigai-t3-adapter {}, for T3 Code {SUPPORTED_T3}.",
-            env!("CARGO_PKG_VERSION")
+    let door = runtime.block_on(Door::open(settings.port))?;
+    introduce(&settings, &certificate);
+    // Not inside `block_on`: it blocks, and gonk's client may not be dropped on an async thread.
+    match ledgers.start()? {
+        Ok(plan) => describe(&plan),
+        Err(why) => log(&format!("{} T3's next query tries again.", why.0)),
+    }
+    log(&format!("Listening at {}", door.url()));
+    log(&format!(
+        "Start T3's server with T3CODE_LINEAR_API_URL={}",
+        door.url()
+    ));
+    log(&if Timestamp::now() < expires {
+        format!("The key expires on {}.", day(expires))
+    } else {
+        format!(
+            "The key expired on {}. Run `ikigai-t3-adapter key new`.",
+            day(expires)
+        )
+    });
+    let schema = schema::schema(Arc::new(ledgers), settings.viewer);
+    runtime.block_on(door.serve(schema, keys));
+    Ok(())
+}
+
+fn check(home: Option<PathBuf>) -> Result<(), String> {
+    let home = config::home(home)?;
+    let settings = config::load(&home)?;
+    let (gonk, certificate) = gonk(&settings)?;
+    introduce(&settings, &certificate);
+    describe(&Ledgers::new(gonk, CodeFile::in_home(&home)).look()?);
+    Ok(())
+}
+
+/// gonk as the settings name it, and the certificate, which must be there from the start.
+fn gonk(settings: &Settings) -> Result<(QuicGonk, Certificate), String> {
+    let files = files(settings);
+    let certificate = files.load()?;
+    Ok((QuicGonk::new(settings.gonk, files), certificate))
+}
+
+fn files(settings: &Settings) -> CertificateFiles {
+    CertificateFiles {
+        dir: settings.cert_dir.clone(),
+        server: settings.server_cert.clone(),
+    }
+}
+
+/// Says what this is, which gonk it reads and who it is there.
+fn introduce(settings: &Settings, certificate: &Certificate) {
+    log(&format!(
+        "ikigai-t3-adapter {}, for T3 Code {SUPPORTED_T3}.",
+        env!("CARGO_PKG_VERSION")
+    ));
+    log(&format!("gonk is at {}.", settings.gonk));
+    log(&format!(
+        "The certificate is {}, with the fingerprint {}.",
+        files(settings).client().display(),
+        certificate.fingerprint
+    ));
+}
+
+/// Says which ledgers T3 is shown and which it is not.
+fn describe(plan: &Plan) {
+    for (ledger, code) in &plan.shown {
+        log(&format!("T3 shows the ledger `{ledger}` as {code}."));
+    }
+    if plan.shown.is_empty() {
+        log(
+            "T3 shows no ledger yet. gonk lists a ledger once something is filed in it and this \
+             certificate may read it.",
+        );
+    }
+    for left_out in &plan.left_out {
+        log(&left_out.to_string());
+    }
+}
+
+/// gonk is asked first, because a code is for good: one given to a name with a typing mistake in
+/// it could never be used again.
+fn code_set(home: Option<PathBuf>, ledger: &str, code: &str) -> Result<(), String> {
+    let home = config::home(home)?;
+    let settings = config::load(&home)?;
+    let code = read_code(code)?;
+    let codes = CodeFile::in_home(&home);
+    codes.load()?;
+    let listed = gonk(&settings)?.0.names().map_err(|why| {
+        format!(
+            "{} No code was set, because one is given only to a ledger gonk lists.",
+            why.0
+        )
+    })?;
+    if !listed.iter().any(|name| name == ledger) {
+        return Err(format!(
+            "gonk lists no ledger named `{ledger}` for this certificate, so no code was set."
         ));
-        log(&format!("Listening at {}", door.url()));
-        log(&format!(
-            "Start T3's server with T3CODE_LINEAR_API_URL={}",
-            door.url()
-        ));
-        log(&if Timestamp::now() < expires {
-            format!("The key expires on {}.", day(expires))
-        } else {
-            format!(
-                "The key expired on {}. Run `ikigai-t3-adapter key new`.",
-                day(expires)
-            )
-        });
-        log(NOT_CONNECTED);
-        let schema = schema::schema(Arc::new(NotConnected), settings.viewer);
-        door.serve(schema, keys).await;
-        Ok(())
-    })
+    }
+    log(&match codes.set(ledger, &code)? {
+        Set::Given => format!("T3 shows the ledger `{ledger}` as {code} from its next query on."),
+        Set::Already => format!("The ledger `{ledger}` has the code {code} already."),
+    });
+    Ok(())
 }
 
 fn key_new(home: Option<PathBuf>) -> Result<(), String> {

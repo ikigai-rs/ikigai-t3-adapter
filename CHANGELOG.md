@@ -6,7 +6,19 @@ that carries it.
 ## Unreleased
 
 - `serve` answers T3 Code `v0.1.17` on `127.0.0.1`. It checks the host name, refuses web pages,
-  and needs the key. It cannot connect to gonk yet, and says so in T3.
+  and needs the key.
+- It reads gonk over QUIC with a certificate enrolled by `ikigai-gonk client add`, and gives T3
+  each ledger that certificate may read as a team. It cannot show a ledger's items yet, and says so
+  in T3.
+- Each ledger gets a short code that T3 accepts, such as `MYAPP` for `my-app`, and keeps it for good
+  in `t3-adapter/codes.toml`. `code set` gives one to a ledger whose name makes none, or the same as
+  another's.
+- `check` says which gonk, certificate, ledgers and codes `serve` would use, and `serve` says the
+  same when it starts.
+- gonk may be down when it starts, and may be restarted while it runs. T3 is told in a sentence, and
+  the next query tries again.
+- New settings: `t3-adapter.gonk`, `t3-adapter.cert-dir` and `t3-adapter.server-cert`. A private key
+  that others on the machine can open stops the start.
 - `key new` makes the key T3 sends, prints it once and keeps only its SHA-256 and its expiry, 90
   days on. An expired key is answered with a sentence that says how to replace it.
 - It serves 64 connections at once and says when it is full. It refuses a query whose fragments or

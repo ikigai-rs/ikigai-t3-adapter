@@ -4,21 +4,34 @@
 //! ```toml
 //! t3-adapter.port = 1071          # this is the default; 0 takes any free port
 //! t3-adapter.viewer = "robin"     # who "assigned to me" means in T3
+//! t3-adapter.gonk = "127.0.0.1:1062"        # gonk's QUIC door; this is the default
+//! t3-adapter.cert-dir = "t3-adapter/gonk"   # what `ikigai-gonk client add` wrote; the default
+//! t3-adapter.server-cert = "gonk.crt"       # gonk's certificate, when it is not in cert-dir
 //! ```
 //!
-//! There is no setting for the address: the door is on 127.0.0.1 and nowhere else.
+//! A path is taken from the config home unless it is absolute or starts with `~/`.
+//!
+//! There is no setting for the address T3 uses: the door is on 127.0.0.1 and nowhere else.
 
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 const NAME: &str = "t3-adapter";
 const PORT: &str = "t3-adapter.port";
 const VIEWER: &str = "t3-adapter.viewer";
+const GONK: &str = "t3-adapter.gonk";
+const CERT_DIR: &str = "t3-adapter.cert-dir";
+const SERVER_CERT: &str = "t3-adapter.server-cert";
 
 /// The port when the configuration names none.
 pub const DEFAULT_PORT: u16 = 1071;
 
 /// The viewer's name when the configuration names none.
 pub const DEFAULT_VIEWER: &str = "t3-adapter";
+
+/// Where gonk's QUIC door is when the configuration does not say: gonk's own default port.
+pub const DEFAULT_GONK: SocketAddr =
+    SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), 1062);
 
 /// What the adapter was configured with.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +40,12 @@ pub struct Settings {
     pub port: u16,
     /// The name T3 shows for the signed-in person.
     pub viewer: String,
+    /// Where gonk's QUIC door is.
+    pub gonk: SocketAddr,
+    /// The folder with this program's certificate and private key.
+    pub cert_dir: PathBuf,
+    /// The certificate gonk must present.
+    pub server_cert: PathBuf,
 }
 
 /// The config home: the directory given with `--config-home`, or the one every ikigai program uses.
@@ -46,15 +65,18 @@ pub fn home(flag: Option<PathBuf>) -> Result<PathBuf, String> {
 pub fn load(home: &Path) -> Result<Settings, String> {
     let path = home.join("config.toml");
     match std::fs::read_to_string(&path) {
-        Ok(text) => parse(&text).map_err(|e| format!("{}: {e}", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => parse(""),
+        Ok(text) => parse(&text, home).map_err(|e| format!("{}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => parse("", home),
         Err(e) => Err(format!("{} could not be read: {e}.", path.display())),
     }
 }
 
-fn parse(text: &str) -> Result<Settings, String> {
+fn parse(text: &str, home: &Path) -> Result<Settings, String> {
     let mut port = None;
     let mut viewer = None;
+    let mut gonk = None;
+    let mut cert_dir = None;
+    let mut server_cert = None;
     for line in text.lines().map(str::trim) {
         if !is_ours(line) {
             continue;
@@ -70,10 +92,14 @@ fn parse(text: &str) -> Result<Settings, String> {
         let slot = match key {
             PORT => &mut port,
             VIEWER => &mut viewer,
+            GONK => &mut gonk,
+            CERT_DIR => &mut cert_dir,
+            SERVER_CERT => &mut server_cert,
             _ => {
                 return Err(format!(
-                    "`{key}` is not a setting of this program, which reads {PORT} and {VIEWER}. \
-                     It always listens on 127.0.0.1, and no setting changes that."
+                    "`{key}` is not a setting of this program, which reads {PORT}, {VIEWER}, \
+                     {GONK}, {CERT_DIR} and {SERVER_CERT}. It always listens on 127.0.0.1, and no \
+                     setting changes that."
                 ))
             }
         };
@@ -81,9 +107,19 @@ fn parse(text: &str) -> Result<Settings, String> {
             return Err(format!("`{key}` is set more than once."));
         }
     }
+    let cert_dir = match cert_dir {
+        Some(value) => read_path(CERT_DIR, &value, home)?,
+        None => home.join(NAME).join("gonk"),
+    };
     Ok(Settings {
         port: port.map_or(Ok(DEFAULT_PORT), |v| read_port(&v))?,
         viewer: viewer.map_or(Ok(DEFAULT_VIEWER.to_string()), |v| read_viewer(&v))?,
+        gonk: gonk.map_or(Ok(DEFAULT_GONK), |v| read_gonk(&v))?,
+        server_cert: match server_cert {
+            Some(value) => read_path(SERVER_CERT, &value, home)?,
+            None => cert_dir.join("server.crt"),
+        },
+        cert_dir,
     })
 }
 
@@ -142,9 +178,41 @@ fn read_viewer(value: &toml::Value) -> Result<String, String> {
         .ok_or_else(|| format!("`{VIEWER}` must be a name in quotes."))
 }
 
+/// An address and not a host name: looking a name up has no time limit of its own, and a read of
+/// gonk must have one.
+fn read_gonk(value: &toml::Value) -> Result<SocketAddr, String> {
+    value
+        .as_str()
+        .and_then(|address| address.parse().ok())
+        .filter(|address: &SocketAddr| address.port() != 0 && !address.ip().is_unspecified())
+        .ok_or_else(|| {
+            format!(
+                "`{GONK}` must be an IP address and a port in quotes, such as \"{DEFAULT_GONK}\"."
+            )
+        })
+}
+
+fn read_path(key: &str, value: &toml::Value, home: &Path) -> Result<PathBuf, String> {
+    let path = value
+        .as_str()
+        .filter(|path| !path.is_empty() && !path.contains(char::is_control))
+        .ok_or_else(|| format!("`{key}` must be a path in quotes."))?;
+    match path.strip_prefix("~/") {
+        Some(rest) => std::env::home_dir()
+            .map(|user| user.join(rest))
+            .ok_or_else(|| format!("`{key}` starts with ~, and HOME is not set.")),
+        // An absolute path replaces the config home here.
+        None => Ok(home.join(path)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse(text: &str) -> Result<Settings, String> {
+        super::parse(text, Path::new("/home/robin/.config/ikigai"))
+    }
 
     #[test]
     fn other_programs_lines_are_theirs() {
@@ -162,6 +230,31 @@ mod tests {
         let settings = parse("# t3-adapter.port = 9999\n").unwrap();
         assert_eq!(settings.port, DEFAULT_PORT);
         assert_eq!(settings.viewer, DEFAULT_VIEWER);
+        assert_eq!(settings.gonk.to_string(), "127.0.0.1:1062");
+        let ours = Path::new("/home/robin/.config/ikigai/t3-adapter/gonk");
+        assert_eq!(settings.cert_dir, ours);
+        assert_eq!(settings.server_cert, ours.join("server.crt"));
+    }
+
+    #[test]
+    fn gonk_and_its_certificates_can_be_elsewhere() {
+        let settings = parse(
+            "t3-adapter.gonk = \"[2001:db8::1]:1070\"\nt3-adapter.cert-dir = \"/srv/laptop\"\n",
+        )
+        .unwrap();
+        assert_eq!(settings.gonk.to_string(), "[2001:db8::1]:1070");
+        assert_eq!(
+            settings.server_cert,
+            Path::new("/srv/laptop").join("server.crt")
+        );
+        let settings = parse(
+            "t3-adapter.server-cert = \"~/gonk.crt\"\nt3-adapter.cert-dir = \"gonk/laptop\"\n",
+        )
+        .unwrap();
+        let user = std::env::home_dir().unwrap();
+        assert_eq!(settings.server_cert, user.join("gonk.crt"));
+        let ours = Path::new("/home/robin/.config/ikigai/gonk/laptop");
+        assert_eq!(settings.cert_dir, ours);
     }
 
     #[test]
@@ -177,6 +270,27 @@ mod tests {
             ("t3-adapter.viewer = robin", "a name needs quotes"),
             ("t3-adapter.viewer = \" \"", "must be a name"),
             ("t3-adapter.viewer = \"a\\u001bb\"", "must be a name"),
+            ("t3-adapter.gonk = 1062", "must be an IP address and a port"),
+            (
+                "t3-adapter.gonk = \"gonk.local:1062\"",
+                "must be an IP address and a port",
+            ),
+            (
+                "t3-adapter.gonk = \"127.0.0.1\"",
+                "must be an IP address and a port",
+            ),
+            (
+                "t3-adapter.gonk = \"0.0.0.0:1062\"",
+                "must be an IP address and a port",
+            ),
+            (
+                "t3-adapter.cert-dir = \"\"",
+                "`t3-adapter.cert-dir` must be a path",
+            ),
+            (
+                "t3-adapter.server-cert = 1",
+                "`t3-adapter.server-cert` must be a path",
+            ),
         ] {
             let refused = parse(line).unwrap_err();
             assert!(refused.contains(says), "{line}: {refused}");
