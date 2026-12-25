@@ -150,16 +150,26 @@ fn it_says_which_gonk_which_ledgers_where_it_listens_and_which_t3() {
             "The certificate is {}, with the fingerprint {fingerprint}.",
             crt.display()
         ),
+        no_codes(home.path()),
         "T3 shows the ledger `my-app` as MYAPP.".to_string(),
         format!("Listening at {url}"),
         format!("Start T3's server with T3CODE_LINEAR_API_URL={url}"),
     ];
-    assert_eq!(serving.banner[..6], said);
-    assert_eq!(serving.banner.len(), 7);
+    assert_eq!(serving.banner[..7], said);
+    assert_eq!(serving.banner.len(), 8);
     no_secret(&serving.banner.join("\n"), home.path(), Some(&serving.key));
     let teams = serving.call().send().body["data"]["teams"].clone();
     let my_app = json!({ "id": "my-app", "key": "MYAPP", "name": "my-app" });
     assert_eq!(teams["nodes"], json!([my_app]));
+}
+
+/// Said at the first start, and at any start after the file was lost.
+fn no_codes(home: &Path) -> String {
+    format!(
+        "There is no codes file {}, so every ledger gets a new code. If T3 has shown your ledgers \
+         before, stop this program and bring the file back first.",
+        home.join("t3-adapter/codes.toml").display()
+    )
 }
 
 /// Neither key is in what was said: not T3's, and not a line of the certificate's.
@@ -188,6 +198,7 @@ fn check_says_the_same_and_changes_nothing() {
     assert_eq!(
         lines[3..],
         [
+            &no_codes(home.path()),
             "T3 shows the ledger `my-app` as MYAPP.",
             "`2026` is not shown: its name makes no code, because a code starts with a letter. \
              Give it one with `ikigai-t3-adapter code set 2026 <CODE>`.",
@@ -196,6 +207,10 @@ fn check_says_the_same_and_changes_nothing() {
     assert!(good.stdout.is_empty());
     no_secret(&said, home.path(), None);
     assert!(!codes.exists());
+
+    // The one that is left out is not said to be missing from gonk.
+    gonk.says(Answer::ledgers(&["2026"]));
+    assert!(!text(&check().stderr).contains("no ledger yet"));
 
     gonk.says(Answer::ledgers(&[]));
     assert!(text(&check().stderr).ends_with(
@@ -304,12 +319,72 @@ fn a_ledger_that_collides_while_it_runs_is_said_once_and_the_rest_is_served() {
 }
 
 #[test]
+fn codes_that_go_missing_while_it_runs_are_not_given_again() {
+    let home = tempfile::tempdir().unwrap();
+    let gonk = GonkDoor::open(Answer::ledgers(&["my-app"]));
+    configure(home.path(), &gonk);
+    let set = run(home.path(), &["code", "set", "my-app", "APP"]);
+    assert!(set.status.success());
+    let serving = Serving::over(home.path(), gonk);
+    assert!(!serving.banner.contains(&no_codes(home.path())));
+    let codes = home.path().join("t3-adapter/codes.toml");
+    let kept = std::fs::read(&codes).unwrap();
+
+    std::fs::remove_file(&codes).unwrap();
+    serving.gonk.says(Answer::ledgers(&["my-app", "app"]));
+    let sentence = format!(
+        "The codes file {} no longer says that APP is the code of `my-app`, which it said before. \
+         Nothing was written. Bring the file back. If you start this program again without it, \
+         ledgers may get other codes, and T3 may show one ledger for another.",
+        codes.display()
+    );
+    let reply = serving.call().send();
+    assert_eq!((reply.status, reply.refusal()), (200, &sentence[..]));
+    assert!(!codes.exists());
+
+    std::fs::write(&codes, kept).unwrap();
+    let reply = serving.call().send();
+    let nodes = &reply.body["data"]["teams"]["nodes"];
+    assert_eq!(nodes.as_array().unwrap().len(), 1, "{}", reply.body);
+    assert_eq!(nodes[0]["key"], "APP");
+    assert_eq!(nodes[0]["name"], "my-app");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_new_ledger_whose_code_cannot_be_written_hides_no_other() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let serving = Serving::start(home.path());
+    let folder = home.path().join("t3-adapter");
+    let allow = |mode| std::fs::set_permissions(&folder, PermissionsExt::from_mode(mode)).unwrap();
+    allow(0o500);
+    serving.gonk.says(Answer::ledgers(&["my-app", "new"]));
+    for _ in 0..3 {
+        let reply = serving.call().send();
+        let nodes = &reply.body["data"]["teams"]["nodes"];
+        assert_eq!(nodes.as_array().unwrap().len(), 1, "{}", reply.body);
+        assert_eq!(nodes[0]["key"], "MYAPP");
+    }
+    allow(0o700);
+    let reply = serving.call().send();
+    assert_eq!(reply.body["data"]["teams"]["nodes"][1]["key"], "NEW");
+    let said: Vec<String> = serving.later.try_iter().collect();
+    let sentence = format!(
+        "`new` is not shown, because a new code must be written down first. {} could not be \
+         written: permission denied.",
+        folder.join("codes.toml").display()
+    );
+    assert_eq!(said, [sentence]);
+}
+
+#[test]
 fn it_starts_without_gonk_and_finds_it_later() {
     let home = tempfile::tempdir().unwrap();
     let mut gonk = GonkDoor::open(Answer::ledgers(&["my-app"]));
     gonk.stop();
     let mut serving = Serving::over(home.path(), gonk);
-    let missing = &serving.banner[3];
+    let missing = &serving.banner[4];
     assert!(missing.starts_with("gonk "), "{missing}");
     assert!(
         missing.ends_with(" T3's next query tries again."),

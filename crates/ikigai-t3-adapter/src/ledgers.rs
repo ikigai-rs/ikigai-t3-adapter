@@ -7,7 +7,7 @@ use crate::codes::{CodeFile, LeftOut, Plan};
 use crate::gonk::{Gonk, GonkError, Inventory, Team};
 use crate::text::log;
 
-/// gonk's list, read anew for every request, so a changed grant shows at once.
+/// gonk's list, read anew for every request, so a changed grant shows at the next one.
 pub struct Ledgers<I> {
     gonk: I,
     codes: CodeFile,

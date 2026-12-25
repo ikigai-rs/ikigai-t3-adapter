@@ -56,16 +56,20 @@ impl Gonk {
         ]
     }
 
-    /// Enrolls a client, and gives back the folder `client add` made for it.
+    /// Enrolls a client, or replaces its grant, and gives back the folder `client add` made for it.
     fn add(&self, name: &str, grants: &[&str]) -> PathBuf {
         let mut command = self.command();
         command.args(["client", "add", name]);
         for grant in grants {
             command.args(["--ledger", grant]);
         }
-        let added = command.args(self.homes()).output().unwrap_or_else(|e| {
-            panic!("this test needs ikigai-gonk on the PATH or in REAL_GONK: {e}")
-        });
+        let added = command
+            .arg("--force")
+            .args(self.homes())
+            .output()
+            .unwrap_or_else(|e| {
+                panic!("this test needs ikigai-gonk on the PATH or in REAL_GONK: {e}")
+            });
         assert!(added.status.success(), "{}", text(&added.stderr));
         let folder = self.home.path().join("c/ikigai/gonk/quic/clients");
         folder.join(name)
@@ -203,6 +207,14 @@ fn the_adapter_reads_what_it_is_granted_and_can_write_nothing() {
     // The granted ledger is a team, and the other is not.
     let mut adapter = Serving::configured(home.path(), gonk);
     let my_app = json!([{ "id": "my-app", "key": "MYAPP", "name": "my-app" }]);
+    assert_eq!(teams(&adapter), my_app);
+
+    // A ledger added to the grant is there at the next query, and one taken away is gone.
+    let grant = |ledgers: &[&str]| adapter.gonk.add("t3-adapter", ledgers);
+    grant(&["my-app=read", "secret=read"]);
+    let secret = json!({ "id": "secret", "key": "SECRET", "name": "secret" });
+    assert_eq!(teams(&adapter), json!([my_app[0], secret]));
+    grant(&["my-app=read"]);
     assert_eq!(teams(&adapter), my_app);
 
     // The adapter's own certificate is refused a write, by gonk, where the writer's is not.

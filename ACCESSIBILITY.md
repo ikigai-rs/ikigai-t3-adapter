@@ -56,11 +56,13 @@ What T3 Code receives, and shows as the detail of a failure, one sentence each:
 | A page size out of range | `first` must be from 1 to 250. | `tests/operations.rs`, exact |
 | gonk did not answer | gonk did not answer at 127.0.0.1:1062. Check that it is running there, then try again. | `tests/quic.rs`, exact |
 | gonk could not be reached | gonk could not be reached at 127.0.0.1:1062, the reason, and: Check that it is running there, and that it was restarted after `ikigai-gonk client add`. | `tests/quic.rs`, exact except the reason |
-| gonk refused this program | gonk at 127.0.0.1:1062 refused this adapter, gonk's reason, and: On gonk's machine, `ikigai-gonk client list` shows what its certificate may read. | `tests/quic.rs`, exact except the reason |
+| gonk refused this program | gonk at 127.0.0.1:1062 refused this adapter, gonk's reason, and: On gonk's machine, `ikigai-gonk client list` names the grant of this certificate, and `gonk/grants.json` in gonk's config home has the ledgers of each grant. | `tests/quic.rs`, exact except the reason |
+| gonk has another certificate | What answers at 127.0.0.1:1062 is not the gonk this adapter knows: its certificate is not the one in /home/robin/.config/ikigai/t3-adapter/gonk/server.crt. If gonk got a new certificate, copy its `server.crt` there again. | `tests/quic.rs`, exact |
 | gonk answered with another error | gonk at 127.0.0.1:1062 answered with an error, and gonk's reason | none |
 | An answer from gonk that is too large | gonk's answer is larger than 1024 KiB, the most this adapter reads. | `tests/quic.rs`, exact |
 | An answer from gonk that this version cannot read | gonk's list of ledgers cannot be read: it is in format 2. This version of ikigai-t3-adapter may be too old for that gonk. | `tests/quic.rs`, exact except the reason |
 | gonk is too slow for all who ask | gonk did not list its ledgers within 15 seconds. Try again in a moment. | `tests/operations.rs`, exact |
+| A codes file that is gone, or has lost a code, while it runs | The codes file, its path, "no longer says that APP is the code of `my-app`, which it said before", and: Nothing was written. Bring the file back. If you start this program again without it, ledgers may get other codes, and T3 may show one ledger for another. | `tests/program.rs`, exact |
 | A certificate that is missing, or a codes file that cannot be used, while it runs | The terminal's sentence, below | as below |
 | This program failed | Reading the ledgers from gonk failed. The answer could not be written as JSON. | none |
 
@@ -71,6 +73,7 @@ What the terminal shows, all of it on standard error except the key, `--help` an
 | The start: version and supported T3, address, what to set for T3, the key's expiry | Listening at http://127.0.0.1:1071/graphql | `tests/program.rs`, exact except the dates |
 | The start and `check`: which gonk and which certificate | gonk is at 127.0.0.1:1062. The certificate is /home/robin/.config/ikigai/t3-adapter/gonk/client.crt, with the fingerprint, and its 64 hexadecimal digits | `tests/program.rs`, exact |
 | The start and `check`: a ledger that is shown, or that there is none | T3 shows the ledger `my-app` as MYAPP. | `tests/program.rs`, exact |
+| The start and `check`, with no codes file | There is no codes file /home/robin/.config/ikigai/t3-adapter/codes.toml, so every ledger gets a new code. If T3 has shown your ledgers before, stop this program and bring the file back first. | `tests/program.rs`, exact |
 | The start without gonk | A sentence about gonk from the table above, and: T3's next query tries again. | `tests/program.rs`, in part |
 | A ledger whose name makes no code | `2026` is not shown: its name makes no code, because a code starts with a letter. Give it one with `ikigai-t3-adapter code set 2026 <CODE>`. | `src/codes.rs` and `tests/program.rs`, exact |
 | Ledgers whose names make the same code | `my-app` and `my_app` are not shown: their names make the same code, MYAPP. Give one of them another with `ikigai-t3-adapter code set my-app <CODE>`. | `src/codes.rs` and `tests/program.rs`, exact |
@@ -80,6 +83,8 @@ What the terminal shows, all of it on standard error except the key, `--help` an
 | `code set`: refused | `my-app` has the code MYAPP, and a code is never changed: an issue key such as MYAPP-12 may be written down somewhere. | `src/codes.rs` and `tests/program.rs`, exact |
 | `code set`: gonk could not be asked | A sentence about gonk from the table above, and: No code was set, because one is given only to a ledger gonk lists. | none |
 | A codes file that cannot be used | The codes file, its path, "cannot be used", the reason, and: It was left as it is. Correct it or bring back a copy. Without it, a ledger may get another code than the one in T3's issue keys. | `tests/program.rs`, exact |
+| A codes file that is a link to nothing | The codes file, its path, "is a link to a file that is not there", and: Nothing was written. Bring that file back, or remove the link to start without any codes. | `src/codes.rs`, exact |
+| A new ledger whose code could not be written | `new` is not shown, because a new code must be written down first. The path, "could not be written", and the system's reason | `src/codes.rs` and `tests/program.rs`, exact |
 | A codes file that could not be read just now, could not be written, or is being written | The codes file, its path, "could not be read just now", the system's reason, and: It was left as it is, so try again. | `src/codes.rs`, in part |
 | A certificate file that is missing | There is no /home/robin/.config/ikigai/t3-adapter/gonk/client.crt, which this program needs to sign in to gonk. On gonk's machine, run `ikigai-gonk client add t3-adapter --ledger <ledger>=read` and restart gonk. Then copy the folder it made to /home/robin/.config/ikigai/t3-adapter/gonk. | `tests/quic.rs`, exact |
 | A private key others can open | Other people on this machine can open the private key /home/robin/.config/ikigai/t3-adapter/gonk/client.key. Make it yours alone with `chmod 600`. | `tests/quic.rs`, exact |
@@ -165,6 +170,8 @@ read.
   multiply, and settings written another way; three sentences that were missing.
 - 2026-12-24: sentences for the connection to gonk, its certificate, the ledgers' codes, and the
   `check` and `code set` commands.
+- 2026-12-24: sentences for a codes file that is lost, is a link to nothing or cannot be written, and
+  for a gonk with a new certificate. What to do after a refusal names what shows a grant's ledgers.
 
 ## References
 

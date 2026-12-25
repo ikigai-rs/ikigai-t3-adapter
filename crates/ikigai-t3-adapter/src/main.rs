@@ -114,11 +114,12 @@ fn serve(home: Option<PathBuf>) -> Result<(), String> {
     let keys = KeyFile::in_home(&home);
     let expires = keys.expires()?;
     let (gonk, certificate) = gonk(&settings)?;
-    let ledgers = Ledgers::new(gonk, CodeFile::in_home(&home));
+    let codes = CodeFile::in_home(&home);
+    let ledgers = Ledgers::new(gonk, codes.clone());
     let runtime = tokio::runtime::Runtime::new()
         .map_err(|e| format!("The program could not start its threads: {e}."))?;
     let door = runtime.block_on(Door::open(settings.port))?;
-    introduce(&settings, &certificate);
+    introduce(&settings, &certificate, &codes);
     // Not inside `block_on`: it blocks, and gonk's client may not be dropped on an async thread.
     match ledgers.start()? {
         Ok(plan) => describe(&plan),
@@ -146,8 +147,9 @@ fn check(home: Option<PathBuf>) -> Result<(), String> {
     let home = config::home(home)?;
     let settings = config::load(&home)?;
     let (gonk, certificate) = gonk(&settings)?;
-    introduce(&settings, &certificate);
-    describe(&Ledgers::new(gonk, CodeFile::in_home(&home)).look()?);
+    let codes = CodeFile::in_home(&home);
+    introduce(&settings, &certificate, &codes);
+    describe(&Ledgers::new(gonk, codes).look()?);
     Ok(())
 }
 
@@ -165,8 +167,8 @@ fn files(settings: &Settings) -> CertificateFiles {
     }
 }
 
-/// Says what this is, which gonk it reads and who it is there.
-fn introduce(settings: &Settings, certificate: &Certificate) {
+/// Says what this is, which gonk it reads and who it is there, and whether there are no codes yet.
+fn introduce(settings: &Settings, certificate: &Certificate, codes: &CodeFile) {
     log(&format!(
         "ikigai-t3-adapter {}, for T3 Code {SUPPORTED_T3}.",
         env!("CARGO_PKG_VERSION")
@@ -177,6 +179,14 @@ fn introduce(settings: &Settings, certificate: &Certificate) {
         files(settings).client().display(),
         certificate.fingerprint
     ));
+    if codes.is_missing() {
+        // This program cannot tell a first start from a lost file. The person can.
+        log(&format!(
+            "There is no codes file {}, so every ledger gets a new code. If T3 has shown your \
+             ledgers before, stop this program and bring the file back first.",
+            codes.path().display()
+        ));
+    }
 }
 
 /// Says which ledgers T3 is shown and which it is not.
@@ -184,7 +194,7 @@ fn describe(plan: &Plan) {
     for (ledger, code) in &plan.shown {
         log(&format!("T3 shows the ledger `{ledger}` as {code}."));
     }
-    if plan.shown.is_empty() {
+    if plan.shown.is_empty() && plan.left_out.is_empty() {
         log(
             "T3 shows no ledger yet. gonk lists a ledger once something is filed in it and this \
              certificate may read it.",

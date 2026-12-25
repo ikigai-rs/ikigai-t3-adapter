@@ -51,7 +51,7 @@ pub const MAX_CONNECTIONS: usize = 64;
 /// an answer.
 pub const MAX_TURNED_AWAY: usize = 32;
 
-/// How long a connection being turned away has to send its request.
+/// How long a connection being turned away has to send its request, headers and body together.
 const TURNING_AWAY: Duration = Duration::from_secs(1);
 
 const SEC_FETCH_SITE: HeaderName = HeaderName::from_static("sec-fetch-site");
@@ -137,11 +137,12 @@ impl Spell {
 /// Answers one request with the reason there is no place for it, and hangs up. The request is read
 /// first, because a client may not read an answer that comes before it has asked.
 async fn turn_away(stream: TcpStream) {
-    let service = service_fn(|request: Request<Incoming>| async {
+    let until = tokio::time::Instant::now() + TURNING_AWAY;
+    let service = service_fn(|request: Request<Incoming>| async move {
         // Its body too: closing on what was not read resets the connection, and the client may lose
         // the answer.
         let body = Limited::new(request.into_body(), MAX_BODY).collect();
-        let _ = tokio::time::timeout(TURNING_AWAY, body).await;
+        let _ = tokio::time::timeout_at(until, body).await;
         Ok::<_, Infallible>(refuse(Refusal(
             StatusCode::SERVICE_UNAVAILABLE,
             format!(

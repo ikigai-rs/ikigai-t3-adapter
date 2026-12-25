@@ -3,13 +3,14 @@
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
 use ikigai_core::{
-    Capability, EndpointSpace, Error, Exact, FnEndpoint, Invocation, Kernel, ReprType,
+    Body, Bytes, Capability, Endpoint, EndpointSpace, Error, Exact, Invocation, Kernel, ReprType,
     Representation, Verb,
 };
 use ikigai_quic::{Admission, Drain, Identity, Session};
@@ -22,6 +23,9 @@ pub enum Answer {
     Denied(String),
     /// Says nothing for this long, then lists no ledger.
     Silence(Duration),
+    /// Sends spaces, this many at a time with a pause between, for longer than anyone should wait:
+    /// it ends after 20 seconds, so that a test that waits for it fails.
+    Endless(usize, Duration),
 }
 
 impl Answer {
@@ -38,6 +42,10 @@ pub struct GonkDoor {
     pub address: SocketAddr,
     pub answer: Arc<Mutex<Answer>>,
     pub asked: Arc<AtomicUsize>,
+    /// Connections opened.
+    pub opened: Arc<AtomicUsize>,
+    /// Bytes of an endless answer.
+    pub sent: Arc<AtomicU64>,
     server: Identity,
     client: Identity,
     serving: Option<(Drain, JoinHandle<()>)>,
@@ -50,6 +58,8 @@ impl GonkDoor {
             address: "127.0.0.1:0".parse().unwrap(),
             answer: Arc::new(Mutex::new(answer)),
             asked: Arc::default(),
+            opened: Arc::default(),
+            sent: Arc::default(),
             server: ikigai_quic::generate(),
             client: ikigai_quic::generate(),
             serving: None,
@@ -77,23 +87,12 @@ impl GonkDoor {
             }
         };
         self.address = socket.local_addr().unwrap();
-        let (answer, asked) = (Arc::clone(&self.answer), Arc::clone(&self.asked));
-        let ledgers = FnEndpoint::new("ledgers", move |call: &Invocation<'_>| {
-            asked.fetch_add(1, Ordering::SeqCst);
-            assert_eq!(call.request.verb, Verb::Source);
-            assert_eq!(call.inline_str("as").unwrap(), "application/json");
-            let answer = answer.lock().unwrap().clone();
-            let text = match answer {
-                Answer::Text(text) => text,
-                Answer::Denied(why) => return Err(Error::Denied(why.into())),
-                Answer::Silence(time) => {
-                    std::thread::sleep(time);
-                    r#"{"schema":1,"ledgers":[]}"#.to_string()
-                }
-            };
-            let json = ReprType::new("application/json");
-            Ok(Representation::new(json, text.into_bytes()))
-        });
+        let ledgers = Ledgers {
+            answer: Arc::clone(&self.answer),
+            asked: Arc::clone(&self.asked),
+            sent: Arc::clone(&self.sent),
+        };
+        let opened = Arc::clone(&self.opened);
         let kernel = Kernel::new(Arc::new(
             EndpointSpace::new().bind(Exact::new("urn:iki:ledger:ledgers"), ledgers),
         ));
@@ -103,7 +102,8 @@ impl GonkDoor {
         let (tell, told) = mpsc::channel();
         let serving = std::thread::spawn(move || {
             tell.send(()).unwrap();
-            let session = |_: &_| {
+            let session = move |_: &_| {
+                opened.fetch_add(1, Ordering::SeqCst);
                 Some(Session {
                     capability: Capability::root(),
                     file_segment: String::new(),
@@ -140,6 +140,53 @@ impl GonkDoor {
     /// The settings that lead to this door.
     pub fn settings(&self) -> String {
         format!("t3-adapter.gonk = \"{}\"\n", self.address)
+    }
+}
+
+struct Ledgers {
+    answer: Arc<Mutex<Answer>>,
+    asked: Arc<AtomicUsize>,
+    sent: Arc<AtomicU64>,
+}
+
+#[async_trait]
+impl Endpoint for Ledgers {
+    async fn invoke(&self, _: &Invocation<'_>) -> Result<Representation, Error> {
+        unreachable!("the door asks for a body")
+    }
+
+    async fn invoke_body(&self, call: &Invocation<'_>) -> Result<Representation<Body>, Error> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(call.request.verb, Verb::Source);
+        assert_eq!(call.inline_str("as").unwrap(), "application/json");
+        let answer = self.answer.lock().unwrap().clone();
+        let body = match answer {
+            Answer::Text(text) => Body::from(text.into_bytes()),
+            Answer::Denied(why) => return Err(Error::Denied(why.into())),
+            Answer::Silence(time) => {
+                std::thread::sleep(time);
+                Body::from(br#"{"schema":1,"ledgers":[]}"#.to_vec())
+            }
+            Answer::Endless(length, pause) => {
+                let sent = Arc::clone(&self.sent);
+                let end = std::time::Instant::now() + Duration::from_secs(20);
+                Body::once(futures_util::stream::unfold((), move |()| {
+                    let sent = Arc::clone(&sent);
+                    async move {
+                        if std::time::Instant::now() > end {
+                            return None;
+                        }
+                        tokio::time::sleep(pause).await;
+                        sent.fetch_add(length as u64, Ordering::SeqCst);
+                        Some((Ok(Bytes::from(vec![b' '; length])), ()))
+                    }
+                }))
+            }
+        };
+        Ok(Representation::from_body(
+            ReprType::new("application/json"),
+            body,
+        ))
     }
 }
 

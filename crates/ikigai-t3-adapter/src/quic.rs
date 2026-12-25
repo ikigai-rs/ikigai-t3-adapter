@@ -4,13 +4,12 @@
 //! would carry the owner's whole authority, and it asks for nothing but reads.
 
 use std::fmt::Display;
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use ikigai_core::{ArgRef, Capability, Error, Iri, Representation, Request, Verb};
+use ikigai_core::{ArgRef, Capability, Error, Iri, Request, Verb};
 use ikigai_quic::{Identity, QuicResolver};
 use serde::Deserialize;
 
@@ -22,12 +21,12 @@ use crate::text::brief;
 /// after 300 seconds without an answer.
 pub const READ_LIMIT: Duration = Duration::from_secs(10);
 
-/// The part of [`READ_LIMIT`] a connection kept from an earlier read gets before a new one is
-/// tried.
-const KEPT_SHARE: u32 = 4;
-
 /// The largest answer read. A ledger takes about 200 bytes of it, and T3 shows 250.
 pub const MAX_ANSWER: usize = 1024 * 1024;
+
+/// How `ikigai-quic` says that the server's certificate is not the pinned one. It has no kind of
+/// its own; if the words change, the sentence is the general one.
+const ANOTHER_GONK: &str = "server certificate does not match the pinned certificate";
 
 /// The version of gonk's JSON this program reads. gonk adds fields without changing it.
 const SCHEMA: u32 = 1;
@@ -115,14 +114,15 @@ fn others_can_open(_: &std::fs::File) -> std::io::Result<bool> {
     Ok(false)
 }
 
-/// gonk over QUIC. It connects at the first read and keeps the connection, which finds a restarted
-/// gonk by itself. After a failure the next read starts over, certificates included, so a new
-/// certificate needs no restart here.
+/// gonk over QUIC, on a new connection for each read.
+///
+/// gonk gives an open connection no more than it had when it was opened, so a ledger added to the
+/// grant would not show on one that was kept. A new one also finds a gonk that was restarted, and
+/// certificates that were replaced.
 pub struct QuicGonk {
     address: SocketAddr,
     files: CertificateFiles,
     limit: Duration,
-    connection: Mutex<Option<Arc<QuicResolver>>>,
 }
 
 impl QuicGonk {
@@ -136,7 +136,6 @@ impl QuicGonk {
             address,
             files,
             limit,
-            connection: Mutex::default(),
         }
     }
 
@@ -147,75 +146,49 @@ impl QuicGonk {
         let iri = Iri::parse(iri).map_err(|e| self.answered(&e))?;
         let request = Request::new(Verb::Source, iri)
             .with_arg("as", ArgRef::Inline(b"application/json".to_vec()));
-        let kept = self.kept().clone();
-        if let Some(kept) = kept {
-            // A gonk that was killed and started again never closed this connection, and the new
-            // one does not know it. So silence here is worth one more try on a new connection.
-            let answer = self.ask(&kept, request.clone(), self.limit / KEPT_SHARE);
-            if !matches!(answer, Err(Error::Timeout(_) | Error::Unavailable(_))) {
-                return self.read(answer);
-            }
-        }
-        let new = self.connect()?;
-        let left = until.saturating_duration_since(Instant::now());
-        self.read(self.ask(&new, request, left))
-    }
-
-    /// Asks once, and drops a connection that failed.
-    fn ask(
-        &self,
-        connection: &Arc<QuicResolver>,
-        request: Request,
-        limit: Duration,
-    ) -> Result<Representation, Error> {
+        let connection = self.connect()?;
+        // `ikigai-quic` limits each wait for a part of the answer, and not the whole. So a wait is
+        // half of what is left, and none is begun that could end too late.
+        let wait = until.saturating_duration_since(Instant::now()) / 2;
+        let connection = connection.with_call_timeout(Some(wait));
         // Asking with every authority is asking with what gonk granted the certificate: gonk
         // answers under the narrower of the two.
-        let answer = connection.issue_as_within(request, &Capability::root(), limit);
-        if answer.is_err() {
-            self.forget(connection);
+        let mut answer = connection
+            .issue_streamed(request, &Capability::root(), &Default::default(), None)
+            .map_err(|e| self.failed(&e))?;
+        let mut bytes = Vec::new();
+        let mut part = vec![0; 64 * 1024];
+        loop {
+            if Instant::now() + wait > until {
+                return Err(self.silent());
+            }
+            match answer.read(&mut part) {
+                Ok(0) => return Ok(bytes),
+                Ok(length) => bytes.extend_from_slice(&part[..length]),
+                Err(e) if e.kind() == ErrorKind::TimedOut => return Err(self.silent()),
+                Err(e) => return Err(self.answered(&e)),
+            }
+            if bytes.len() > MAX_ANSWER {
+                // Dropping the answer tells gonk to stop sending it.
+                return Err(GonkError(format!(
+                    "gonk's answer is larger than {} KiB, the most this adapter reads.",
+                    MAX_ANSWER / 1024
+                )));
+            }
         }
-        answer.map(|(answer, _)| answer)
     }
 
-    fn read(&self, answer: Result<Representation, Error>) -> Result<Vec<u8>, GonkError> {
-        match answer {
-            Ok(answer) if answer.bytes.len() > MAX_ANSWER => Err(GonkError(format!(
-                "gonk's answer is larger than {} KiB, the most this adapter reads.",
-                MAX_ANSWER / 1024
-            ))),
-            Ok(answer) => Ok(answer.bytes),
-            Err(e) => Err(self.failed(&e)),
-        }
-    }
-
-    /// A new connection, which is kept. No lock is held meanwhile, so that a gonk that does not
-    /// answer keeps each read waiting once and not in turn.
-    fn connect(&self) -> Result<Arc<QuicResolver>, GonkError> {
+    /// `ikigai-quic` gives up connecting after 5 seconds.
+    fn connect(&self) -> Result<QuicResolver, GonkError> {
         let with = self.files.load().map_err(GonkError)?;
-        let made =
-            ikigai_quic::connect_with(self.address, &with.identity, &with.server, self.limit)
-                .map_err(|e| match e.kind() {
-                    std::io::ErrorKind::TimedOut => self.silent(),
-                    std::io::ErrorKind::PermissionDenied => self.refused(&e),
-                    _ => self.unreachable(&e),
-                })?;
-        let made = Arc::new(made);
-        *self.kept() = Some(Arc::clone(&made));
-        Ok(made)
-    }
-
-    fn kept(&self) -> std::sync::MutexGuard<'_, Option<Arc<QuicResolver>>> {
-        self.connection
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Drops a connection that failed, unless another read has replaced it.
-    fn forget(&self, failed: &Arc<QuicResolver>) {
-        let mut kept = self.kept();
-        if kept.as_ref().is_some_and(|kept| Arc::ptr_eq(kept, failed)) {
-            *kept = None;
-        }
+        ikigai_quic::connect_with(self.address, &with.identity, &with.server, self.limit).map_err(
+            |e| match e.kind() {
+                ErrorKind::TimedOut => self.silent(),
+                ErrorKind::PermissionDenied => self.refused(&e),
+                _ if e.to_string().contains(ANOTHER_GONK) => self.changed(),
+                _ => self.unreachable(&e),
+            },
+        )
     }
 
     fn failed(&self, e: &Error) -> GonkError {
@@ -243,10 +216,20 @@ impl QuicGonk {
         ))
     }
 
+    fn changed(&self) -> GonkError {
+        GonkError(format!(
+            "What answers at {} is not the gonk this adapter knows: its certificate is not the one \
+             in {}. If gonk got a new certificate, copy its `server.crt` there again.",
+            self.address,
+            self.files.server.display()
+        ))
+    }
+
     fn refused(&self, e: &dyn Display) -> GonkError {
         GonkError(format!(
             "gonk at {} refused this adapter: {}. On gonk's machine, `ikigai-gonk client list` \
-             shows what its certificate may read.",
+             names the grant of this certificate, and `gonk/grants.json` in gonk's config home has \
+             the ledgers of each grant.",
             self.address,
             reason(e)
         ))

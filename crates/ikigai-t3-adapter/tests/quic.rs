@@ -3,6 +3,7 @@
 mod common;
 
 use std::net::UdpSocket;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use common::gonk_door::{write_bundle, Answer, GonkDoor};
@@ -14,6 +15,8 @@ struct Scene {
     home: tempfile::TempDir,
     gonk: QuicGonk,
 }
+
+const TOO_LARGE: &str = "gonk's answer is larger than 1024 KiB, the most this adapter reads.";
 
 fn scene(answer: Answer) -> Scene {
     scene_within(answer, READ_LIMIT)
@@ -97,32 +100,42 @@ fn a_gonk_that_says_nothing_is_not_waited_for() {
     assert!(asked.elapsed() < READ_LIMIT);
 }
 
-/// As when gonk was killed: the connection looks open, and nobody is at the other end of it.
+/// gonk gives a connection what the grant held when it was opened.
 #[test]
-fn silence_on_a_kept_connection_is_tried_again_on_a_new_one() {
-    let limit = Duration::from_secs(4);
-    let scene = scene_within(Answer::ledgers(&["my-app"]), limit);
-    assert_eq!(scene.gonk.names(), names(&["my-app"]));
-    scene.door.says(Answer::Silence(limit * 2));
-    let list = std::thread::scope(|threads| {
-        let read = threads.spawn(|| scene.gonk.names());
-        while scene.door.asked() < 2 {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        scene.door.says(Answer::ledgers(&["my-app", "other"]));
-        read.join().unwrap()
-    });
-    assert_eq!(list, names(&["my-app", "other"]));
-    assert_eq!(scene.door.asked(), 3);
+fn each_read_is_on_a_connection_of_its_own() {
+    let scene = scene(Answer::ledgers(&["my-app"]));
+    for read in 1..=3 {
+        scene.gonk.names().unwrap();
+        assert_eq!(scene.door.opened.load(Ordering::SeqCst), read);
+    }
+}
+
+#[test]
+fn an_answer_that_never_ends_is_not_taken_in() {
+    let scene = scene(Answer::Endless(64 * 1024, Duration::ZERO));
+    assert_eq!(refusal(&scene.gonk), TOO_LARGE);
+    // What was on its way comes on top, and no more: QUIC holds the rest back at gonk.
+    let sent = scene.door.sent.load(Ordering::SeqCst);
+    assert!(sent > MAX_ANSWER as u64);
+    std::thread::sleep(Duration::from_millis(200));
+    let sent = scene.door.sent.load(Ordering::SeqCst);
+    assert!(sent < 32 * 1024 * 1024, "{sent}");
+}
+
+#[test]
+fn an_answer_that_drips_in_is_held_to_the_same_limit() {
+    let limit = Duration::from_secs(2);
+    let scene = scene_within(Answer::Endless(1, Duration::from_millis(50)), limit);
+    let asked = Instant::now();
+    assert!(refusal(&scene.gonk).starts_with("gonk did not answer at "));
+    assert!(asked.elapsed() <= limit, "{:?}", asked.elapsed());
+    assert!(scene.door.sent.load(Ordering::SeqCst) > 5);
 }
 
 #[test]
 fn what_gonk_returns_is_bounded_and_made_plain() {
     let scene = scene(Answer::Text(" ".repeat(MAX_ANSWER + 1)));
-    assert_eq!(
-        refusal(&scene.gonk),
-        "gonk's answer is larger than 1024 KiB, the most this adapter reads."
-    );
+    assert_eq!(refusal(&scene.gonk), TOO_LARGE);
     let too_old = "This version of ikigai-t3-adapter may be too old for that gonk.";
     for (answer, why) in [
         (r#"{"schema":2,"ledgers":[]}"#, "it is in format 2. "),
@@ -144,8 +157,9 @@ fn what_gonk_returns_is_bounded_and_made_plain() {
     let start = format!("gonk at {} refused this adapter: ", scene.door.address);
     assert!(refused.starts_with(&start), "{refused}");
     assert!(refused.contains("not\\u{1b}[2J\\nyours!!!"), "{refused}");
-    let end =
-        "!…. On gonk's machine, `ikigai-gonk client list` shows what its certificate may read.";
+    let end = "!…. On gonk's machine, `ikigai-gonk client list` names the grant of this \
+               certificate, and `gonk/grants.json` in gonk's config home has the ledgers of each \
+               grant.";
     assert!(refused.ends_with(end), "{refused}");
     assert!(refused.len() < 600);
 }
@@ -168,8 +182,16 @@ fn only_an_enrolled_certificate_and_only_the_pinned_gonk() {
     // Something else at gonk's address, which does not hold the pinned certificate's key.
     let mut impostor = good.clone();
     impostor.server = files.client();
-    let refused = refusal(&QuicGonk::new(scene.door.address, impostor));
-    assert!(refused.starts_with(&start), "{refused}");
+    let changed = format!(
+        "What answers at {} is not the gonk this adapter knows: its certificate is not the one in \
+         {}. If gonk got a new certificate, copy its `server.crt` there again.",
+        scene.door.address,
+        impostor.server.display()
+    );
+    assert_eq!(
+        refusal(&QuicGonk::new(scene.door.address, impostor)),
+        changed
+    );
     assert_eq!(scene.door.asked(), 0);
 }
 
@@ -225,24 +247,4 @@ fn certificates_that_cannot_be_used_are_said_in_words() {
             files.dir.display()
         )
     );
-}
-
-#[test]
-fn after_a_refusal_the_certificates_are_read_again() {
-    let scene = scene(Answer::ledgers(&["my-app"]));
-    let files = scene.door.enroll(scene.home.path());
-    assert_eq!(scene.gonk.names(), names(&["my-app"]));
-    let key = files.dir.join("client.key");
-    std::fs::remove_file(&key).unwrap();
-    assert_eq!(scene.gonk.names(), names(&["my-app"]), "it is connected");
-
-    scene
-        .door
-        .says(Answer::Denied("no longer yours".to_string()));
-    assert!(refusal(&scene.gonk).contains("refused this adapter"));
-    scene.door.says(Answer::ledgers(&["my-app"]));
-    let missing = format!("There is no {}", key.display());
-    assert!(refusal(&scene.gonk).starts_with(&missing));
-    scene.door.enroll(scene.home.path());
-    assert_eq!(scene.gonk.names(), names(&["my-app"]));
 }

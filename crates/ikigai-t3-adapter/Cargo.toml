@@ -47,3 +47,8 @@ tempfile = "3"
 tokio = { version = "1", features = ["net", "rt-multi-thread", "sync", "time"] }
 # Reads one configuration value by TOML's own rules, and reads and writes the ledger codes.
 toml = { version = "1", default-features = false, features = ["display", "parse", "serde", "std"] }
+
+[dev-dependencies]
+# The stand-in for gonk streams an answer that never ends.
+async-trait = "0.1"
+futures-util = { version = "0.3", default-features = false }

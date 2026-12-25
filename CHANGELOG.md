@@ -12,11 +12,13 @@ that carries it.
   in T3.
 - Each ledger gets a short code that T3 accepts, such as `MYAPP` for `my-app`, and keeps it for good
   in `t3-adapter/codes.toml`. `code set` gives one to a ledger whose name makes none, or the same as
-  another's.
+  another's. The file may be a link. If it is lost or loses a code while `serve` runs, T3 is told and
+  nothing is written; at a start without it, a line says so.
 - `check` says which gonk, certificate, ledgers and codes `serve` would use, and `serve` says the
   same when it starts.
 - gonk may be down when it starts, and may be restarted while it runs. T3 is told in a sentence, and
-  the next query tries again.
+  the next query tries again. A ledger added to the certificate's grant, or taken from it, shows at
+  the next query. If gonk has a new certificate, a sentence says to copy it.
 - New settings: `t3-adapter.gonk`, `t3-adapter.cert-dir` and `t3-adapter.server-cert`. A private key
   that others on the machine can open stops the start.
 - `key new` makes the key T3 sends, prints it once and keeps only its SHA-256 and its expiry, 90

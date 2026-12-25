@@ -2,7 +2,7 @@
 
 mod common;
 
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpStream, UdpSocket};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -246,6 +246,27 @@ fn a_full_door_says_so_and_still_answers_who_is_inside() {
         assert!(left.elapsed() < Duration::from_secs(5));
     }
     served(good.send());
+}
+
+/// The second to send a request in is for all of it: headers and body do not get one each.
+#[test]
+fn a_full_door_waits_one_second_for_a_slow_request() {
+    let adapter = adapter();
+    let _filling: Vec<TcpStream> = (0..MAX_CONNECTIONS)
+        .map(|_| connect(adapter.port))
+        .collect();
+    let started = Instant::now();
+    let mut slow = connect(adapter.port);
+    slow.write_all(b"POST /graphql HTTP/1.1\r\nhost: localhost\r\n")
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(700));
+    slow.write_all(b"content-length: 9\r\n\r\nhalf").unwrap();
+    let mut start = [0; 12];
+    slow.read_exact(&mut start).unwrap();
+    assert_eq!(&start, b"HTTP/1.1 503");
+    let took = started.elapsed();
+    assert!(took > Duration::from_millis(900), "{took:?}");
+    assert!(took < Duration::from_millis(1500), "{took:?}");
 }
 
 #[test]

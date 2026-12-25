@@ -9,12 +9,17 @@
 //! not try to tell them apart: a ledger gonk does not list is not shown, its code stays with its
 //! name, and it has the same code if it comes back. Nothing is written when a ledger goes, so a
 //! read that failed can retire nothing.
+//!
+//! The file is the only record of the codes. A running program remembers those it read, and goes no
+//! further when the file has lost one. A program that starts cannot know what was there, so it says
+//! that there is no file.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{File, TryLockError};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -74,6 +79,8 @@ pub enum LeftOut {
     Collision { code: String, ledgers: Vec<String> },
     /// gonk listed something that is not a ledger's name.
     NotAName(String),
+    /// Ledgers that are new, while the codes file cannot be written.
+    Unwritten { ledgers: Vec<String>, why: String },
 }
 
 impl fmt::Display for LeftOut {
@@ -105,6 +112,12 @@ impl fmt::Display for LeftOut {
                 "gonk lists a ledger named `{name}`, which is not shown: this version of \
                  ikigai-t3-adapter does not know such a name."
             ),
+            LeftOut::Unwritten { ledgers, why } => write!(
+                f,
+                "{} {} not shown, because a new code must be written down first. {why}",
+                listed(ledgers),
+                if ledgers.len() == 1 { "is" } else { "are" }
+            ),
         }
     }
 }
@@ -115,6 +128,19 @@ fn listed(names: &[String]) -> String {
     match quoted.split_last() {
         Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
         _ => quoted.concat(),
+    }
+}
+
+impl Plan {
+    /// The same plan when the new codes could not be written: nobody is shown a code that is not
+    /// on file.
+    fn without_new(mut self, why: String) -> Plan {
+        let ledgers: Vec<String> = std::mem::take(&mut self.new).into_keys().collect();
+        for ledger in &ledgers {
+            self.shown.remove(ledger);
+        }
+        self.left_out.push(LeftOut::Unwritten { ledgers, why });
+        self
     }
 }
 
@@ -205,10 +231,20 @@ pub enum Set {
     Already,
 }
 
+/// Why a change to the codes was not made, as a sentence.
+enum NotChanged {
+    /// The codes do not allow it, or the file cannot be used.
+    Refused(String),
+    /// The file is good, and could not be written.
+    Unwritten(String),
+}
+
 /// Where the codes are kept.
 #[derive(Debug, Clone)]
 pub struct CodeFile {
     path: PathBuf,
+    /// Every code this program has read or written. The file must have them all.
+    seen: Arc<Mutex<Codes>>,
 }
 
 impl CodeFile {
@@ -217,6 +253,7 @@ impl CodeFile {
     pub fn in_home(home: &Path) -> CodeFile {
         CodeFile {
             path: home.join("t3-adapter").join("codes.toml"),
+            seen: Arc::default(),
         }
     }
 
@@ -224,11 +261,47 @@ impl CodeFile {
         &self.path
     }
 
-    /// Every code given so far. No file is no codes yet; a file that cannot be used is an error.
+    /// Whether there is no codes file, not even a link to one that is gone.
+    pub fn is_missing(&self) -> bool {
+        std::fs::symlink_metadata(&self.path)
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    }
+
+    /// Every code given so far. No file is no codes yet, unless this program has read some. A file
+    /// that cannot be used, or has lost a code, is an error.
     pub fn load(&self) -> Result<Codes, String> {
+        // Taken before the file is read: another thread may write a new code in between, and the
+        // file only grows.
+        let seen = self.seen().clone();
+        let codes = self.read()?;
+        if let Some((ledger, code)) = seen.iter().find(|(l, code)| codes.get(*l) != Some(code)) {
+            return Err(format!(
+                "The codes file {} no longer says that {code} is the code of `{ledger}`, which it \
+                 said before. Nothing was written. Bring the file back. If you start this program \
+                 again without it, ledgers may get other codes, and T3 may show one ledger for \
+                 another.",
+                self.path.display()
+            ));
+        }
+        self.seen().extend(codes.clone());
+        Ok(codes)
+    }
+
+    fn seen(&self) -> std::sync::MutexGuard<'_, Codes> {
+        self.seen.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn read(&self) -> Result<Codes, String> {
         let text = match std::fs::read_to_string(&self.path) {
             Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Codes::new()),
+            Err(_) if self.is_missing() => return Ok(Codes::new()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(format!(
+                    "The codes file {} is a link to a file that is not there. Nothing was written. \
+                     Bring that file back, or remove the link to start without any codes.",
+                    self.path.display()
+                ))
+            }
             Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
                 return Err(self.damaged("it is not text"))
             }
@@ -261,7 +334,8 @@ impl CodeFile {
     }
 
     /// Plans for the listed ledgers and writes down the codes that are new. `accept` sees the plan
-    /// first, and nothing is written when it refuses.
+    /// first, and nothing is written when it refuses. When the file cannot be written, the ledgers
+    /// that have codes are still shown, and the new ones are left out.
     pub fn settle(
         &self,
         listed: &BTreeSet<String>,
@@ -272,13 +346,18 @@ impl CodeFile {
         if planned.new.is_empty() {
             return Ok(planned);
         }
-        // Another run may have given a code since, so it is planned again from what it left.
-        self.change(|codes| {
+        // Another run may have given a code since, so it is planned again from what it left. More
+        // codes make no new collision, so what was accepted still is.
+        let changed = self.change(|codes| {
             let planned = plan(codes, listed);
-            accept(&planned)?;
             codes.extend(planned.new.clone());
             Ok(planned)
-        })
+        });
+        match changed {
+            Ok(planned) => Ok(planned),
+            Err(NotChanged::Refused(why)) => Err(why),
+            Err(NotChanged::Unwritten(why)) => Ok(planned.without_new(why)),
+        }
     }
 
     /// Gives a ledger its first code.
@@ -287,7 +366,7 @@ impl CodeFile {
             return Err(LeftOut::NotAName(brief(ledger)).to_string());
         }
         let code = &read_code(code)?;
-        self.change(|codes| {
+        let changed = self.change(|codes| {
             if let Some(has) = codes.get(ledger) {
                 return if has == code {
                     Ok(Set::Already)
@@ -306,21 +385,43 @@ impl CodeFile {
             }
             codes.insert(ledger.to_string(), code.to_string());
             Ok(Set::Given)
+        });
+        changed.map_err(|e| match e {
+            NotChanged::Refused(why) | NotChanged::Unwritten(why) => why,
         })
     }
 
     /// Reads, changes and writes the file while no other run of this program can. The lock is on a
     /// file beside it, because writing replaces the file itself.
-    fn change<T>(&self, change: impl FnOnce(&mut Codes) -> Result<T, String>) -> Result<T, String> {
-        let unwritable =
-            |e: std::io::Error| format!("{} could not be written: {e}.", self.path.display());
+    ///
+    /// A `codes.toml` that is a link stays one: the file it leads to is locked and written, so two
+    /// config homes that link to one file wait for each other.
+    fn change<T>(
+        &self,
+        change: impl FnOnce(&mut Codes) -> Result<T, String>,
+    ) -> Result<T, NotChanged> {
+        // Found before the folder is made: a link that leads nowhere is refused here.
+        self.load().map_err(NotChanged::Refused)?;
+        let unwritable = |e: std::io::Error| {
+            NotChanged::Unwritten(format!(
+                "{} could not be written: {e}.",
+                self.path.display()
+            ))
+        };
         let dir = self.path.parent().unwrap_or(Path::new("."));
         std::fs::create_dir_all(dir).map_err(unwritable)?;
+        let file = if self.is_missing() {
+            self.path.clone()
+        } else {
+            self.path.canonicalize().map_err(unwritable)?
+        };
+        let mut beside = file.clone().into_os_string();
+        beside.push(".lock");
         let lock = File::options()
             .create(true)
             .truncate(false)
             .write(true)
-            .open(self.path.with_extension("lock"))
+            .open(beside)
             .map_err(unwritable)?;
         let asked = Instant::now();
         loop {
@@ -331,38 +432,23 @@ impl CodeFile {
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 Err(TryLockError::WouldBlock) => {
-                    return Err(format!(
+                    return Err(NotChanged::Unwritten(format!(
                         "{} is being written by another run of ikigai-t3-adapter. Try again in a \
                          moment.",
                         self.path.display()
-                    ))
+                    )))
                 }
             }
         }
-        let before = self.load()?;
+        let before = self.load().map_err(NotChanged::Refused)?;
         let mut codes = before.clone();
-        let done = change(&mut codes)?;
+        let done = change(&mut codes).map_err(NotChanged::Refused)?;
         if codes != before {
-            self.store(codes).map_err(unwritable)?;
+            store(&file, codes.clone()).map_err(unwritable)?;
+            self.seen().extend(codes);
         }
         Ok(done)
     }
-
-    fn store(&self, codes: Codes) -> std::io::Result<()> {
-        let record = Record {
-            format: FORMAT,
-            codes,
-        };
-        let text = toml::to_string(&record).map_err(std::io::Error::other)?;
-        let dir = self.path.parent().unwrap_or(Path::new("."));
-        let mut file = tempfile::NamedTempFile::new_in(dir)?;
-        file.write_all(HEADING.as_bytes())?;
-        file.write_all(text.as_bytes())?;
-        file.as_file().sync_all()?;
-        file.persist(&self.path)?;
-        Ok(())
-    }
-
     fn invalid(&self, e: &toml::de::Error) -> String {
         self.damaged(e.message())
     }
@@ -377,6 +463,27 @@ impl CodeFile {
             self.path.display()
         )
     }
+}
+
+/// Replaces the file whole: at any moment there is the old one or the new one.
+fn store(path: &Path, codes: Codes) -> std::io::Result<()> {
+    let record = Record {
+        format: FORMAT,
+        codes,
+    };
+    let text = toml::to_string(&record).map_err(std::io::Error::other)?;
+    let dir = path.parent().unwrap_or(Path::new("."));
+    // Its own error names a file with another name each time, and would be logged each time.
+    let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.kind())?;
+    file.write_all(HEADING.as_bytes())?;
+    file.write_all(text.as_bytes())?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    // The new name is on the disk once the folder is. The file is in place either way, and not
+    // every file system can do this, so a failure here is not one of the write.
+    #[cfg(unix)]
+    let _ = File::open(dir).and_then(|dir| dir.sync_all());
+    Ok(())
 }
 
 /// The code a person asked for, in capitals.
@@ -603,14 +710,121 @@ mod tests {
             .map(|entry| entry.unwrap().file_name())
             .collect();
         left.sort();
-        assert_eq!(left, ["codes.lock", "codes.toml"]);
+        assert_eq!(left, ["codes.toml", "codes.toml.lock"]);
+    }
+
+    #[test]
+    fn a_file_that_lost_a_code_is_refused_by_a_program_that_read_it() {
+        let (home, file) = scratch();
+        settle(&file, &["my-app", "other"]);
+        let good = std::fs::read_to_string(file.path()).unwrap();
+        let renamed = good.replace("\"MYAPP\"", "\"APP\"");
+        let without = good.replace("my-app = \"MYAPP\"\n", "");
+        for lost in [None, Some(renamed), Some(without)] {
+            match &lost {
+                None => std::fs::remove_file(file.path()).unwrap(),
+                Some(text) => std::fs::write(file.path(), text).unwrap(),
+            }
+            for refused in [
+                file.load().unwrap_err(),
+                file.settle(&names(&["new"]), |_| Ok(())).unwrap_err(),
+                file.set("new", "NEW").unwrap_err(),
+            ] {
+                let says = "no longer says that MYAPP is the code of `my-app`";
+                assert!(refused.contains(says), "{refused}");
+            }
+            assert_eq!(std::fs::read_to_string(file.path()).ok(), lost);
+        }
+        std::fs::write(file.path(), &good).unwrap();
+        assert_eq!(settle(&file, &["my-app"]).shown["my-app"], "MYAPP");
+        // One that starts has nothing to compare with.
+        std::fs::remove_file(file.path()).unwrap();
+        let started = CodeFile::in_home(home.path());
+        assert!(started.is_missing());
+        assert_eq!(started.load(), Ok(Codes::new()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_no_file_is_not_a_first_start() {
+        let (home, file) = scratch();
+        std::fs::create_dir_all(file.path().parent().unwrap()).unwrap();
+        let target = home.path().join("unmounted/codes.toml");
+        std::os::unix::fs::symlink(&target, file.path()).unwrap();
+        assert!(!file.is_missing());
+        let sentence = format!(
+            "The codes file {} is a link to a file that is not there. Nothing was written. Bring \
+             that file back, or remove the link to start without any codes.",
+            file.path().display()
+        );
+        assert_eq!(file.load(), Err(sentence.clone()));
+        assert_eq!(
+            file.settle(&names(&["a"]), |_| Ok(())),
+            Err(sentence.clone())
+        );
+        assert_eq!(file.set("a", "A"), Err(sentence));
+        assert_eq!(std::fs::read_link(file.path()).unwrap(), target);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn homes_that_link_to_one_file_write_it_in_turn() {
+        let shared = tempfile::tempdir().unwrap();
+        let target = shared.path().join("t3 codes");
+        std::fs::write(&target, "format = 1\n[codes]\nold = \"OLD\"\n").unwrap();
+        let homes: Vec<_> = (0..2)
+            .map(|_| {
+                let (home, file) = scratch();
+                std::fs::create_dir_all(file.path().parent().unwrap()).unwrap();
+                std::os::unix::fs::symlink(&target, file.path()).unwrap();
+                (home, file)
+            })
+            .collect();
+        std::thread::scope(|threads| {
+            for n in 0..8 {
+                let file = homes[n % 2].1.clone();
+                threads.spawn(move || file.set(&format!("l{n}"), &format!("L{n}")).unwrap());
+            }
+        });
+        for (_home, file) in &homes {
+            assert_eq!(std::fs::read_link(file.path()).unwrap(), target);
+            let folder = std::fs::read_dir(file.path().parent().unwrap()).unwrap();
+            assert_eq!(folder.count(), 1, "the lock is beside the file itself");
+            assert_eq!(file.load().unwrap().len(), 9);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_code_that_cannot_be_written_is_not_shown_and_hides_no_other() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_home, file) = scratch();
+        settle(&file, &["my-app"]);
+        let folder = file.path().parent().unwrap();
+        let allow =
+            |mode| std::fs::set_permissions(folder, PermissionsExt::from_mode(mode)).unwrap();
+        allow(0o500);
+        let plan = settle(&file, &["a", "b", "my-app"]);
+        // The same words every time, so that it is logged once.
+        assert_eq!(settle(&file, &["a", "b", "my-app"]), plan);
+        allow(0o700);
+        assert_eq!(plan.shown, codes(&[("my-app", "MYAPP")]));
+        assert_eq!(plan.new, Codes::new());
+        assert_eq!(
+            plan.left_out[0].to_string(),
+            format!(
+                "`a` and `b` are not shown, because a new code must be written down first. {} \
+                 could not be written: permission denied.",
+                file.path().display()
+            )
+        );
     }
 
     #[test]
     fn a_writer_that_never_finishes_is_not_waited_for() {
         let (_home, file) = scratch();
         settle(&file, &["my-app"]);
-        let lock = File::open(file.path().with_extension("lock")).unwrap();
+        let lock = File::open(file.path().with_extension("toml.lock")).unwrap();
         lock.lock().unwrap();
         let asked = Instant::now();
         let refused = file.set("other", "OTHER").unwrap_err();
@@ -619,7 +833,10 @@ mod tests {
             "{refused}"
         );
         assert!(asked.elapsed() < LOCK_PATIENCE * 2);
-        // Reading needs no lock, so T3 still sees the ledgers that have codes.
+        // T3 still sees the ledgers that have codes, also beside a new one.
         assert_eq!(settle(&file, &["my-app"]).shown.len(), 1);
+        let plan = settle(&file, &["my-app", "other"]);
+        assert_eq!(plan.shown, codes(&[("my-app", "MYAPP")]));
+        assert_eq!(plan.left_out.len(), 1);
     }
 }
