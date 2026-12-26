@@ -3,9 +3,9 @@
 Shows [gonk](https://github.com/ikigai-rs/ikigai-gonk) ledgers in the Issues panel of
 [T3 Code](https://github.com/pingdotgg/t3code), read-only, with no change to T3 and none to gonk.
 
-**Status: it lists ledgers, not yet their items.** T3 accepts the key and is given the ledgers you
-chose, as teams. Asked for the items in one, it answers "This version of ikigai-t3-adapter lists
-ledgers only. It cannot show their items yet." It is not released, so you build it with cargo.
+**Status: it shows ledgers, their items and the comments on them.** It answers every query T3 Code
+`v0.1.17` sends to read issues. It has been tested with those queries and not yet with T3 itself. It
+is not released, so you build it with cargo.
 
 ## How it works
 
@@ -81,6 +81,42 @@ You need a running gonk, and cargo to build this program with.
 gonk may be stopped and started at any time. While it is down, T3 shows a sentence that says so, and
 the next query after it is back is answered.
 
+## What T3 shows
+
+| In T3 | In gonk |
+|---|---|
+| Team | A ledger |
+| Issue, such as `MYAPP-12` | Item 12 of that ledger |
+| Assignee | Whoever has claimed the item |
+| State Open or Claimed | An open item, without or with a claim |
+| State Done or Duplicate | An item closed as `done` or `duplicate` |
+| State Closed without work | An item closed for any other reason, or for none |
+| Labels, comments, author | The same |
+
+"Assigned to me" is what `t3-adapter.viewer` has claimed, so set that to the name you claim items
+with. gonk does not say when an item was closed, so T3 is given no such date.
+
+**Text is shown as it was written.** The program sends an item's body and comments to T3 unchanged,
+and T3 shows them as Markdown. T3 v0.1.17 removes unsafe HTML and links such as `javascript:`. It
+may load pictures a body names, from wherever they are.
+
+**Lists come in pages.** T3 asks for 50 at a time, and gonk is asked again for each page. An item that
+changes between two pages can move, so it may show twice or not at all until the list is loaded again.
+A page that cannot be continued says so.
+
+**Comments start with the oldest**, 50 at a time. T3's button for more of them says "Load older
+comments", and here it brings newer ones. T3 puts them in order of time.
+
+**A search** finds items with that text in the title or body. Searching for `12`, `#12` or `MYAPP-12`
+also finds item 12, and puts it first.
+
+**The labels T3 offers** are those on the 500 items that changed last, because gonk has no list of
+labels. In a larger ledger T3 says that there are more. Filtering by a label finds every item with it.
+
+**What gonk cannot be asked is refused, not ignored.** gonk's lists cannot be filtered by author or by
+who was mentioned, so T3 shows a sentence that says so instead of a list that is not what you asked
+for. An item gonk itself cannot read is left out, and a line where `serve` runs names it.
+
 ## Codes
 
 T3 writes an issue as `MYAPP-12`, and accepts only letters and digits before the number, a letter
@@ -152,6 +188,7 @@ with `--config-home`):
 | `t3-adapter.gonk` | `"127.0.0.1:1062"` | The address and port of gonk's QUIC door. An IP address, not a host name. |
 | `t3-adapter.cert-dir` | `"t3-adapter/gonk"` | The folder `ikigai-gonk client add` made: `client.crt`, `client.key` and `server.crt`. |
 | `t3-adapter.server-cert` | `server.crt` in that folder | gonk's certificate, if it is somewhere else. |
+| `t3-adapter.gonk-page` | `"http://localhost:1062"`, or the address and port of `t3-adapter.gonk` | Where gonk's own pages are, for the links T3 opens. |
 
 A path starts from the config home, unless it is absolute or starts with `~/`.
 
@@ -169,6 +206,9 @@ large once its fragments and variables are written out where they are used.
 It serves 64 connections at once and tells the next client that it is full. A connection that says
 nothing is closed after 10 seconds.
 
+It answers only the 12 operations T3 `v0.1.17` sends, by their names. It makes at most three reads of
+gonk for one request, waits 15 seconds for them together, and sends an answer of at most 4 MiB.
+
 Every change T3 asks for is refused: ledgers are read-only here. gonk would refuse it too, because
 the certificate is enrolled to read. This program never uses gonk's own socket, which carries the
 owner's whole authority.
@@ -176,11 +216,11 @@ owner's whole authority.
 It accepts only the gonk whose certificate is in the folder. If gonk gets a new certificate, copy its
 `server.crt` there again.
 
-It keeps no copy of what gonk said and opens a new connection for each of T3's queries, so a changed
-grant shows at the next one, wider or narrower.
+It keeps no copy of what gonk said and opens a new connection for each read, so a changed grant shows
+at T3's next query, wider or narrower.
 
 It gives gonk 10 seconds for a whole read, 5 of them to connect, and stops receiving once an answer
-is over 1 MiB. At most four connections are open at once. Two things can still happen with a gonk that
+is over 2 MiB. At most four connections are open at once. Two things can still happen with a gonk that
 misbehaves:
 
 - gonk sends an answer in parts of at most 256 KiB. One that sent it as a single part could make this

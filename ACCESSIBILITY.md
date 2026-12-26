@@ -20,8 +20,8 @@ Adapted from the [ACCESSIBILITY.md template](https://github.com/mgifford/ACCESSI
 | Private channel | [private vulnerability reporting](https://github.com/ikigai-rs/ikigai-t3-adapter/security/advisories/new), for anything security-sensitive |
 | Target | WCAG 2.2 Level AA, for any page or terminal that presents this output |
 | Status | Evaluation in progress. No conformance claim. |
-| Last reviewed | 2026-12-24 |
-| Next review | when the program shows a ledger's items |
+| Last reviewed | 2026-12-26 |
+| Next review | when T3 Code itself has been run against the program |
 
 ## Commitment
 
@@ -52,19 +52,29 @@ What T3 Code receives, and shows as the detail of a failure, one sentence each:
 | A query whose values nest too deep, or are too many or too long | The query comes to more than 2000 values once its variables are written out. | `tests/program.rs`, exact |
 | A query the schema does not have | The GraphQL library's own sentence, which names the field. | `tests/operations.rs`, in part |
 | A change to a ledger | gonk ledgers are read-only through T3. Make this change on gonk's own page. | `tests/operations.rs`, exact |
-| A read this version lacks | This version of ikigai-t3-adapter lists ledgers only. It cannot show their items yet. | `tests/operations.rs`, exact |
+| An operation T3 does not send | T3 Code v0.1.17 does not send the query `X`, so this adapter does not answer it. | `tests/operations.rs`, exact |
+| An operation without a name | T3 Code v0.1.17 names every operation it sends, and this one has no name, so this adapter does not answer it. | `tests/operations.rs`, exact |
+| An issue or comment that is not there, or is in a ledger T3 is not shown | The issue `MYAPP-99` was not found in the ledgers T3 is shown. | `tests/items.rs`, exact |
+| A code T3 is not shown | T3 is shown no ledger with the code `X`. It is shown those that have a code and that gonk lets this adapter read. | `tests/items.rs`, exact |
+| A filter gonk has no answer for | The gonk adapter cannot filter by author: gonk's list of items has no author filter. | `tests/items.rs`, exact |
+| A filter in a form T3 does not send | Labels are filtered by `some.name.eq` and nothing else. | `tests/items.rs`, exact |
+| A name or label gonk cannot be asked for | gonk cannot be asked for the label `a,b`. | `tests/items.rs`, exact |
+| A page that cannot be continued | This list cannot be continued: the cursor is not one this adapter gave for it. Load the list again. | `tests/items.rs`, exact |
+| A list asked for each issue's text, or comments in another order | A list of issues has no `description`. Ask for one issue at a time. | `tests/items.rs`, exact |
+| A query that needs too many reads | This query needs more than 3 reads of gonk, the most this adapter makes for one. | `tests/items.rs`, exact |
+| An answer that would be too large | The answer comes to more than 4096 KiB, the most this adapter sends. | `tests/items.rs`, exact |
 | A page size out of range | `first` must be from 1 to 250. | `tests/operations.rs`, exact |
 | gonk did not answer | gonk did not answer at 127.0.0.1:1062. Check that it is running there, then try again. | `tests/quic.rs`, exact |
 | gonk could not be reached | gonk could not be reached at 127.0.0.1:1062, the reason, and: Check that it is running there, and that it was restarted after `ikigai-gonk client add`. | `tests/quic.rs`, exact except the reason |
 | gonk refused this program | gonk at 127.0.0.1:1062 refused this adapter, gonk's reason, and: On gonk's machine, `ikigai-gonk client list` names the grant of this certificate, and `gonk/grants.json` in gonk's config home has the ledgers of each grant. | `tests/quic.rs`, exact except the reason |
 | gonk has another certificate | What answers at 127.0.0.1:1062 is not the gonk this adapter knows: its certificate is not the one in /home/robin/.config/ikigai/t3-adapter/gonk/server.crt. If gonk got a new certificate, copy its `server.crt` there again. | `tests/quic.rs`, exact |
 | gonk answered with another error | gonk at 127.0.0.1:1062 answered with an error, and gonk's reason | none |
-| An answer from gonk that is too large | gonk's answer is larger than 1024 KiB, the most this adapter reads. | `tests/quic.rs`, exact |
-| An answer from gonk that this version cannot read | gonk's list of ledgers cannot be read: it is in format 2. This version of ikigai-t3-adapter may be too old for that gonk. | `tests/quic.rs`, exact except the reason |
-| gonk is too slow for all who ask | gonk did not list its ledgers within 15 seconds. Try again in a moment. | `tests/operations.rs`, exact |
+| An answer from gonk that is too large | gonk's answer is larger than 2048 KiB, the most this adapter reads. | `tests/quic.rs`, exact |
+| An answer from gonk that this version cannot read | gonk's list of the items in `my-app` cannot be read: it is in format 2. This version of ikigai-t3-adapter may be too old for that gonk. | `tests/quic.rs`, exact except the reason |
+| gonk is too slow for all who ask | gonk did not answer within 15 seconds. Try again in a moment. | `tests/operations.rs`, exact |
 | A codes file that is gone, or has lost a code, while it runs | The codes file, its path, "no longer says that APP is the code of `my-app`, which it said before", and: Nothing was written. Bring the file back. If it is back already, start this program again. Without the file, ledgers may get other codes, and T3 may show one ledger for another. | `tests/program.rs`, exact |
 | A certificate that is missing, or a codes file that cannot be used, while it runs | The terminal's sentence, below | as below |
-| This program failed | Reading the ledgers from gonk failed. The answer could not be written as JSON. | none |
+| This program failed | Reading from gonk failed. The answer could not be written as JSON. | none |
 
 What the terminal shows, all of it on standard error except the key, `--help` and `--version`:
 
@@ -90,12 +100,15 @@ What the terminal shows, all of it on standard error except the key, `--help` an
 | A private key others can open | Other people on this machine can open the private key /home/robin/.config/ikigai/t3-adapter/gonk/client.key. Make it yours alone with `chmod 600`. | `tests/quic.rs`, exact |
 | Certificates that do not fit together | The certificate in one folder cannot be used with gonk's in another file, and the reason | `tests/quic.rs`, exact except the reason |
 | A new key, and what to do with it | This is the only time the key is shown. Paste it into T3's Linear key field. | `tests/program.rs`, in part |
-| A setting that is refused | `t3-adapter.bind` is not a setting of this program, which reads t3-adapter.port, t3-adapter.viewer, t3-adapter.gonk, t3-adapter.cert-dir and t3-adapter.server-cert. | `tests/program.rs` and `src/config.rs`, in part |
+| A setting that is refused | `t3-adapter.bind` is not a setting of this program, which reads t3-adapter.port, t3-adapter.viewer, t3-adapter.gonk, t3-adapter.cert-dir, t3-adapter.server-cert and t3-adapter.gonk-page. | `tests/program.rs` and `src/config.rs`, in part |
 | A command that is not known, with the usage text | `start` is not a command. | `tests/program.rs`, exact |
 | A port that could not be opened | 127.0.0.1:1071 could not be opened, and the system's reason | `tests/program.rs`, in part |
 | A setting written another way | `[t3-adapter]` is not written as this program reads its settings. Write each on a line of its own, such as `t3-adapter.port = 1071`. | `src/config.rs`, exact |
 | A connection that could not be accepted | A connection could not be accepted, the system's reason, and: This is said once, until a minute passes without it. | `tests/program.rs`, exact except the reason |
 | A system service that failed | The program could not start its threads, and the system's reason | none |
+| Items gonk itself cannot read | gonk cannot read an item of `my-app`, so T3 is not shown it: and the item's name in gonk | `tests/program.rs`, exact |
+| Labels that may be missing from T3's list | T3 is offered the labels of the 500 items of `my-app` that changed last, because the ledger has more items than that. | `tests/program.rs`, exact |
+| Labels of one item left out because T3 reads 250 at most | T3 reads at most 250 labels of MYAPP-1, which has 251. | `tests/program.rs`, exact |
 | Ledgers left out because T3 reads 250 at most | T3 reads at most 250 ledgers, so these are not shown: a, b. | none |
 
 ### Not ours to fix, still ours to report
@@ -123,7 +136,7 @@ No conformance claim. The output has been tested for its words, and not with ass
 
 | Check | Result | Evidence |
 |---|---|---|
-| Refusals over HTTP are the exact sentences above | Pass | `cargo test --test door --test operations`, for the rows marked exact |
+| Refusals over HTTP are the exact sentences above | Pass | `cargo test --test door --test operations --test items`, for the rows marked exact |
 | Terminal text is the sentences above | Pass | `cargo test --lib --test program --test quic`, for the parts the table names |
 | Outside text cannot send control characters to the terminal | Pass | the documentation test on `plain` in `src/text.rs`; `cargo test --test quic what_gonk_returns` for gonk's words |
 | No meaning carried by color | Pass | the program emits no color or style codes: `grep -rn '\\x1b\|\\u{1b}' crates/*/src` finds only the example in `text.rs` that escapes one |
@@ -136,6 +149,10 @@ No conformance claim. The output has been tested for its words, and not with ass
 
 - A sentence for a missing or wrong key, or for a caller taken for a web page, is replaced by T3's
   "Linear rejected the API key". The README says what that can mean and what to do.
+- T3's button for more comments says "Load older comments". gonk's comments start with the oldest, so
+  here it brings newer ones. The words are T3's, and the README says what the button does.
+- An item's state is a word as well as a color in T3. The five words are this program's, and T3 chooses
+  how to show them.
 - The certificate's fingerprint is 64 characters, which a screen reader spells out. It is the last
   thing in its sentence, so it can be skipped.
 - The key is 59 characters and is meant to be copied, not read. Piping `key new` to a clipboard
@@ -172,6 +189,8 @@ read.
   `check` and `code set` commands.
 - 2026-12-24: sentences for a codes file that is lost, is a link to nothing or cannot be written, and
   for a gonk with a new certificate. What to do after a refusal names what shows a grant's ledgers.
+- 2026-12-26: sentences for issue lists, issues, comments, labels, filters, search and paging, and for
+  operations T3 does not send. The sentence that items cannot be shown yet is gone.
 
 ## References
 

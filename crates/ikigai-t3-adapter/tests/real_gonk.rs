@@ -11,161 +11,21 @@
 
 mod common;
 
-use std::io::{BufRead, BufReader};
-use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
-use std::time::Duration;
+use std::path::Path;
 
+use common::generated::Generated;
 use common::program::{run, text, Serving};
-use ikigai_core::{ArgRef, Capability, Error, Iri, Representation, Request, Verb};
-use ikigai_quic::{Identity, QuicResolver};
+use common::real_gonk::{Client, Gonk};
+use ikigai_core::{Error, Verb};
 use serde_json::{json, Value};
 
-const PATIENCE: Duration = Duration::from_secs(60);
-
-/// A gonk of this test's own.
-struct Gonk {
-    /// Under `/tmp`, because the socket's path may be 104 bytes long at most.
-    home: tempfile::TempDir,
-    address: SocketAddr,
-    running: Option<Child>,
-}
-
-impl Gonk {
-    fn command(&self) -> Command {
-        let home = self.home.path();
-        let mut command =
-            Command::new(std::env::var_os("REAL_GONK").unwrap_or("ikigai-gonk".into()));
-        command
-            .current_dir(home)
-            .env("HOME", home)
-            .env("XDG_CONFIG_HOME", home.join("c"))
-            .stdin(Stdio::null());
-        command
-    }
-
-    fn homes(&self) -> [PathBuf; 4] {
-        let home = self.home.path();
-        [
-            "--config-home".into(),
-            home.join("c/ikigai"),
-            "--data-home".into(),
-            home.join("d"),
-        ]
-    }
-
-    /// Enrolls a client, or replaces its grant, and gives back the folder `client add` made for it.
-    fn add(&self, name: &str, grants: &[&str]) -> PathBuf {
-        let mut command = self.command();
-        command.args(["client", "add", name]);
-        for grant in grants {
-            command.args(["--ledger", grant]);
-        }
-        let added = command
-            .arg("--force")
-            .args(self.homes())
-            .output()
-            .unwrap_or_else(|e| {
-                panic!("this test needs ikigai-gonk on the PATH or in REAL_GONK: {e}")
-            });
-        assert!(added.status.success(), "{}", text(&added.stderr));
-        let folder = self.home.path().join("c/ikigai/gonk/quic/clients");
-        folder.join(name)
-    }
-
-    /// Starts it, the second time at the port it had the first.
-    fn start(&mut self) {
-        let socket = self.home.path().join("g.sock");
-        let mut child = self
-            .command()
-            .args(["--port", "0", "--no-backup"])
-            .args(self.homes())
-            .arg("--socket")
-            .arg(socket)
-            .args(["--quic-bind", &self.address.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let (tell, told) = mpsc::channel();
-        let lines = BufReader::new(child.stderr.take().unwrap()).lines();
-        // Read to the end, or gonk would have nowhere to write its log.
-        std::thread::spawn(move || {
-            for line in lines.map_while(Result::ok) {
-                let _ = tell.send(line);
-            }
-        });
-        self.running = Some(child);
-        let mut said = String::new();
-        loop {
-            let line = told
-                .recv_timeout(PATIENCE)
-                .unwrap_or_else(|_| panic!("gonk did not start:\n{said}"));
-            said.push_str(&line);
-            said.push('\n');
-            let line = line.trim_start();
-            if let Some((_, rest)) = line.split_once("udp ").filter(|_| line.starts_with("quic")) {
-                let address = rest.split_whitespace().next().unwrap();
-                self.address = address.parse().unwrap();
-            }
-            if line.starts_with("mount") {
-                break;
-            }
-        }
-        assert_ne!(self.address.port(), 0, "{said}");
-    }
-
-    fn stop(&mut self) {
-        if let Some(mut child) = self.running.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
-
-impl Drop for Gonk {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
-/// A client of gonk's that is not the adapter's code, for what the adapter cannot do itself.
-struct Client(QuicResolver);
-
-impl Client {
-    fn with(folder: &Path, address: SocketAddr) -> Client {
-        let read = |file: &str| std::fs::read_to_string(folder.join(file)).unwrap();
-        let identity = Identity {
-            cert_pem: read("client.crt"),
-            key_pem: read("client.key"),
-        };
-        let server = read("server.crt");
-        Client(ikigai_quic::connect_with(address, &identity, &server, PATIENCE).unwrap())
-    }
-
-    fn issue(&self, verb: Verb, iri: &str, args: &[(&str, &str)]) -> Result<Representation, Error> {
-        let mut request = Request::new(verb, Iri::parse(iri).unwrap());
-        for (name, value) in args {
-            request = request.with_arg(*name, ArgRef::Inline(value.as_bytes().to_vec()));
-        }
-        let answer = self
-            .0
-            .issue_as_within(request, &Capability::root(), PATIENCE);
-        answer.map(|(answer, _)| answer)
-    }
-
-    fn file(&self, ledger: &str, title: &str) -> Result<Representation, Error> {
-        let append = format!("urn:iki:ledger:{ledger}:append");
-        self.issue(Verb::Sink, &append, &[("content", title)])
-    }
-
-    fn items(&self, ledger: &str) -> String {
-        let items = format!("urn:iki:ledger:{ledger}:items");
-        let json = [("as", "application/json")];
-        text(&self.issue(Verb::Source, &items, &json).unwrap().bytes)
-    }
+fn configure(home: &Path, gonk: &Gonk, folder: &Path) {
+    let settings = format!(
+        "t3-adapter.port = 0\nt3-adapter.gonk = \"{}\"\nt3-adapter.cert-dir = \"{}\"\n",
+        gonk.address,
+        folder.display()
+    );
+    std::fs::write(home.join("config.toml"), settings).unwrap();
 }
 
 fn teams(adapter: &Serving<Gonk>) -> Value {
@@ -178,11 +38,7 @@ fn teams(adapter: &Serving<Gonk>) -> Value {
 #[test]
 #[ignore = "needs the released ikigai-gonk; run with `cargo test --test real_gonk -- --ignored`"]
 fn the_adapter_reads_what_it_is_granted_and_can_write_nothing() {
-    let mut gonk = Gonk {
-        home: tempfile::Builder::new().tempdir_in("/tmp").unwrap(),
-        address: "127.0.0.1:0".parse().unwrap(),
-        running: None,
-    };
+    let mut gonk = Gonk::scratch();
     let writer = gonk.add("writer", &["my-app=write", "secret=write"]);
     let folder = gonk.add("t3-adapter", &["my-app=read"]);
     gonk.start();
@@ -192,12 +48,7 @@ fn the_adapter_reads_what_it_is_granted_and_can_write_nothing() {
 
     // The folder is used where `client add` left it.
     let home = tempfile::tempdir().unwrap();
-    let settings = format!(
-        "t3-adapter.port = 0\nt3-adapter.gonk = \"{}\"\nt3-adapter.cert-dir = \"{}\"\n",
-        gonk.address,
-        folder.display()
-    );
-    std::fs::write(home.path().join("config.toml"), settings).unwrap();
+    configure(home.path(), &gonk, &folder);
     let check = run(home.path(), &["check"]);
     let said = text(&check.stderr);
     assert!(check.status.success(), "{said}");
@@ -240,4 +91,193 @@ fn the_adapter_reads_what_it_is_granted_and_can_write_nothing() {
     adapter.gonk.stop();
     adapter.gonk.start();
     assert_eq!(teams(&adapter), my_app);
+}
+
+/// One of T3's queries, whose answer must be what T3 decodes.
+fn data(adapter: &Serving<Gonk>, operation: &str, variables: Value) -> Value {
+    let reply = adapter.call().graphql(operation, variables).send();
+    assert_eq!(reply.status, 200);
+    assert!(reply.body.get("errors").is_none(), "{}", reply.body);
+    let data = reply.body["data"].clone();
+    Generated::pinned().check(operation, &data).unwrap();
+    data
+}
+
+/// Every issue of a list, two at a time, by number.
+fn list(adapter: &Serving<Gonk>, filter: Value, order: &str) -> Vec<u64> {
+    let mut whole = json!({ "team": { "key": { "eq": "MYAPP" } } });
+    for (field, value) in filter.as_object().unwrap() {
+        whole[field] = value.clone();
+    }
+    let mut asked = json!({ "first": 2, "after": null, "orderBy": order, "filter": whole });
+    let mut numbers = Vec::new();
+    loop {
+        let page = data(adapter, "T3Issues", asked.clone())["issues"].clone();
+        let nodes = page["nodes"].as_array().unwrap();
+        assert!(nodes.len() <= 2);
+        numbers.extend(
+            nodes
+                .iter()
+                .map(|issue| issue["number"].as_f64().unwrap() as u64),
+        );
+        if page["pageInfo"]["hasNextPage"] == false {
+            return numbers;
+        }
+        asked["after"] = page["pageInfo"]["endCursor"].clone();
+    }
+}
+
+#[test]
+#[ignore = "needs the released ikigai-gonk; run with `cargo test --test real_gonk -- --ignored`"]
+fn t3_reads_the_items_of_a_ledger() {
+    let mut gonk = Gonk::scratch();
+    let writer = gonk.add("writer", &["my-app=write", "secret=write"]);
+    let folder = gonk.add("t3-adapter", &["my-app=read"]);
+    gonk.start();
+    let writer = Client::with(&writer, gonk.address);
+    let write = |what: &str, args: &[(&str, &str)]| {
+        let iri = format!("urn:iki:ledger:my-app:{what}");
+        writer.issue(Verb::Sink, &iri, args).unwrap();
+    };
+    let body = "# Steps\n\n1. <b>Open</b> it, \"quoted\" \\ {braces} \u{1f600}\n2. [link](https://a.test/?b&c)";
+    let file = |title: &str, labels: &str| {
+        let mut args = vec![("content", title)];
+        if !labels.is_empty() {
+            args.push(("labels", labels));
+        }
+        write("append", &args);
+    };
+    file(&format!("Crash at noon\n\n{body}"), "bug,ui");
+    file("Second\n\nIt CRASHES too, like 7.", "bug");
+    for title in ["Third", "Fourth", "Fifth", "Sixth", "Seventh"] {
+        file(title, "");
+    }
+    writer.file("secret", "Not for T3").unwrap();
+    write("claim", &[("item", "2"), ("content", "robin")]);
+    for (item, reason) in [
+        ("3", "done"),
+        ("4", "wontfix"),
+        ("5", "duplicate"),
+        ("6", "superseded"),
+    ] {
+        write(
+            "close",
+            &[("item", item), ("reason", reason), ("content", "Closed.")],
+        );
+    }
+    for comment in ["one", "two \u{202e}\u{1f600}", "three"] {
+        write("comment", &[("item", "1"), ("content", comment)]);
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    configure(home.path(), &gonk, &folder);
+    let adapter = Serving::configured(home.path(), gonk);
+
+    // Lists of more than one page, in both orders. 1 was commented on last.
+    let created = list(&adapter, json!({}), "createdAt");
+    assert_eq!(created, [7, 6, 5, 4, 3, 2, 1]);
+    let updated = list(&adapter, json!({}), "updatedAt");
+    assert_eq!(updated, [1, 6, 5, 4, 3, 2, 7]);
+
+    // Each filter, as gonk itself understands it.
+    let closed = json!(["completed", "canceled", "duplicate"]);
+    let labeled = |name: &str| json!({ "labels": { "some": { "name": { "eq": name } } } });
+    let text = |text: &str| {
+        json!([
+            { "title": { "containsIgnoreCase": text } },
+            { "description": { "containsIgnoreCase": text } },
+        ])
+    };
+    let mut seven = text("7");
+    let clause = json!({ "number": { "eq": 7 } });
+    seven.as_array_mut().unwrap().push(clause);
+    for (filter, numbers) in [
+        (
+            json!({ "state": { "type": { "nin": closed } } }),
+            vec![7, 2, 1],
+        ),
+        (
+            json!({ "state": { "type": { "in": closed } } }),
+            vec![6, 5, 4, 3],
+        ),
+        (
+            json!({ "assignee": { "displayName": { "eq": "robin" } } }),
+            vec![2],
+        ),
+        (
+            json!({ "assignee": { "displayName": { "eq": "sam" } } }),
+            vec![],
+        ),
+        (json!({ "and": [labeled("bug")] }), vec![2, 1]),
+        (json!({ "and": [labeled("bug"), labeled("ui")] }), vec![1]),
+        (json!({ "or": text("crash") }), vec![2, 1]),
+        (json!({ "or": seven }), vec![7, 2]),
+    ] {
+        assert_eq!(
+            list(&adapter, filter.clone(), "createdAt"),
+            numbers,
+            "{filter}"
+        );
+    }
+
+    // An issue, with its text and its comments as they were written.
+    let issue = data(
+        &adapter,
+        "T3Issue",
+        json!({ "id": "MYAPP-1", "comments": 2 }),
+    )["issue"]
+        .clone();
+    assert_eq!(issue["title"], "Crash at noon");
+    assert_eq!(issue["description"], body);
+    assert_eq!(issue["labels"]["nodes"][1]["name"], "ui");
+    let port = adapter.gonk.address.port();
+    let url = format!("http://localhost:{port}/l/my-app/item/1");
+    assert_eq!(issue["url"], url);
+    let page = &issue["comments"];
+    assert_eq!(page["nodes"][0]["body"], "one");
+    assert_eq!(page["nodes"][1]["body"], "two \u{202e}\u{1f600}");
+    let after = &page["pageInfo"]["endCursor"];
+    let rest = json!({ "id": issue["id"], "first": 2, "after": after });
+    let rest = data(&adapter, "T3Comments", rest)["issue"]["comments"].clone();
+    assert_eq!(rest["nodes"].as_array().unwrap().len(), 1);
+    assert_eq!(rest["nodes"][0]["body"], "three");
+    assert_eq!(rest["pageInfo"]["hasNextPage"], false);
+    let id = &rest["nodes"][0]["id"];
+    let comment = data(&adapter, "T3CommentReactions", json!({ "id": id }));
+    assert_eq!(comment["comment"]["issue"]["id"], issue["id"]);
+
+    // Every state this gonk can close an item in.
+    for (number, state) in [
+        (1, "gonk-open"),
+        (2, "gonk-claimed"),
+        (3, "gonk-done"),
+        (4, "gonk-dropped"),
+        (5, "gonk-duplicate"),
+        (6, "gonk-dropped"),
+    ] {
+        let id = format!("MYAPP-{number}");
+        let issue = data(&adapter, "T3Issue", json!({ "id": id, "comments": 1 }));
+        assert_eq!(issue["issue"]["state"]["id"], state, "{number}");
+    }
+
+    let team = data(&adapter, "T3Team", json!({ "key": "MYAPP" }));
+    let labels = &team["teams"]["nodes"][0]["labels"];
+    let names: Vec<_> = labels["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| &l["name"])
+        .collect();
+    assert_eq!(names, ["bug", "ui"]);
+    assert_eq!(labels["pageInfo"]["hasNextPage"], false);
+
+    // gonk's own word for an item that is not there is "not found" here too.
+    for id in ["MYAPP-99", "SECRET-1", "urn:iki:ledger:my-app:item:nosuch"] {
+        let absent = json!({ "id": id, "comments": 50 });
+        let reply = adapter.call().graphql("T3Issue", absent).send();
+        assert_eq!(
+            reply.refusal(),
+            format!("The issue `{id}` was not found in the ledgers T3 is shown.")
+        );
+    }
 }

@@ -5,6 +5,7 @@ pub mod generated;
 pub mod gonk_door;
 pub mod operations;
 pub mod program;
+pub mod real_gonk;
 
 use std::io::{Read, Write};
 use std::net::TcpStream;

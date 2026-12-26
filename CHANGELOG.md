@@ -8,8 +8,14 @@ that carries it.
 - `serve` answers T3 Code `v0.1.17` on `127.0.0.1`. It checks the host name, refuses web pages,
   and needs the key.
 - It reads gonk over QUIC with a certificate enrolled by `ikigai-gonk client add`, and gives T3
-  each ledger that certificate may read as a team. It cannot show a ledger's items yet, and says so
-  in T3.
+  each ledger that certificate may read as a team.
+- T3 shows the items of a ledger as issues, with their state, labels, claim, text and comments. Lists
+  can be filtered by state, label and who has claimed the item, searched, sorted and paged. Searching
+  for an item's number finds that item first.
+- A filter gonk cannot be asked for, such as the author, is refused with a sentence. So are a page that
+  cannot be continued and an operation T3 `v0.1.17` does not send.
+- One request makes at most three reads of gonk, and its answer is at most 4 MiB. An answer of gonk's
+  may be 2 MiB.
 - Each ledger gets a short code that T3 accepts, such as `MYAPP` for `my-app`, and keeps it for good
   in `t3-adapter/codes.toml`. `code set` gives one to a ledger whose name makes none, or the same as
   another's. The file may be a link. If it is lost or loses a code while `serve` runs, T3 is told and
@@ -19,7 +25,8 @@ that carries it.
 - gonk may be down when it starts, and may be restarted while it runs. T3 is told in a sentence, and
   the next query tries again. A ledger added to the certificate's grant, or taken from it, shows at
   the next query. If gonk has a new certificate, a sentence says to copy it.
-- New settings: `t3-adapter.gonk`, `t3-adapter.cert-dir` and `t3-adapter.server-cert`. A private key
+- New settings: `t3-adapter.gonk`, `t3-adapter.cert-dir`, `t3-adapter.server-cert`, and
+  `t3-adapter.gonk-page`, which says where the links T3 opens lead. A private key
   that others on the machine can open stops the start.
 - `key new` makes the key T3 sends, prints it once and keeps only its SHA-256 and its expiry, 90
   days on. An expired key is answered with a sentence that says how to replace it.

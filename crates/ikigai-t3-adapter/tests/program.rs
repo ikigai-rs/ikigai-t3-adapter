@@ -732,6 +732,54 @@ fn items_gonk_cannot_read_hide_no_other_and_are_logged_once() {
     assert!(more.is_err(), "{more:?}");
 }
 
+#[test]
+fn labels_t3_may_not_see_are_logged_once() {
+    let home = tempfile::tempdir().unwrap();
+    let time = "2026-01-01T00:00:00.000Z";
+    let item = |number: usize| {
+        let labels = if number == 1 { 251 } else { 0 };
+        json!({
+            "number": number, "iri": format!("urn:iki:ledger:my-app:item:01test{number}"),
+            "title": "An item", "body": "", "status": "open", "closed_reason": null,
+            "labels": (0..labels).map(|n| format!("l{n}")).collect::<Vec<_>>(), "author": null,
+            "claim": null, "created": time, "modified": time, "comments": [],
+        })
+    };
+    let list = json!({
+        "schema": 1, "ledger": "my-app", "total": 501, "offset": 0, "unreadable": [],
+        "items": (1..=500).map(item).collect::<Vec<_>>(),
+    });
+    let ledgers = json!({ "schema": 1, "ledgers": [{ "name": "my-app" }] });
+    let one = json!({ "schema": 1, "ledger": "my-app", "item": item(1) });
+    let answers = Answer::Each(vec![
+        ("urn:iki:ledger:ledgers", ledgers.to_string()),
+        ("urn:iki:ledger:my-app:items", list.to_string()),
+        ("urn:iki:ledger:my-app:item:1", one.to_string()),
+    ]);
+    let serving = Serving::over(home.path(), GonkDoor::open(answers));
+    for _ in 0..2 {
+        let team = json!({ "key": "MYAPP" });
+        let reply = serving.call().graphql("T3Team", team).send();
+        let labels = &reply.body["data"]["teams"]["nodes"][0]["labels"];
+        assert_eq!(labels["pageInfo"]["hasNextPage"], true, "{}", reply.body);
+    }
+    let said = |line: &str| {
+        let said = serving.later.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(said, line);
+    };
+    said(
+        "T3 is offered the labels of the 500 items of `my-app` that changed last, because the \
+         ledger has more items than that.",
+    );
+    let cut = "query T3Issue{issue(id:\"MYAPP-1\"){labels(first:250){pageInfo{hasNextPage}}}}";
+    let reply = serving.call().query(cut).send();
+    let page = &reply.body["data"]["issue"]["labels"]["pageInfo"];
+    assert_eq!(page["hasNextPage"], true, "{}", reply.body);
+    said("T3 reads at most 250 labels of MYAPP-1, which has 251.");
+    let more = serving.later.recv_timeout(Duration::from_millis(200));
+    assert!(more.is_err(), "{more:?}");
+}
+
 /// A machine with no open files left cannot read the key file or accept a connection. Neither says
 /// anything about the key.
 #[cfg(unix)]
