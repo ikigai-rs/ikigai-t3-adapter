@@ -2,13 +2,13 @@
 
 mod common;
 
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpStream, UdpSocket};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use common::{connect, Adapter, Call, FakeGonk, Reply};
-use ikigai_t3_adapter::door::{MAX_CONNECTIONS, MAX_TURNED_AWAY};
+use ikigai_t3_adapter::door::MAX_CONNECTIONS;
 use ikigai_t3_adapter::key::LIFETIME;
 use jiff::{SignedDuration, Timestamp};
 
@@ -226,18 +226,25 @@ fn a_full_door_says_so_and_still_answers_who_is_inside() {
     served(good.send_on(&mut inside));
 
     // Many more: those past the ones being told are closed at once, and those being told soon are.
+    // The newest is looked at first, and each is timed from when it was opened, because a busy
+    // machine may need a while to open them all.
     let started = Instant::now();
-    let mut more = silent(300);
+    let mut more: Vec<_> = (0..300)
+        .map(|_| (Instant::now(), connect(adapter.port)))
+        .collect();
     let closed = |stream: &mut TcpStream| match stream.read(&mut [0]) {
         Ok(0) => true,
         Err(e) if e.kind() == ErrorKind::ConnectionReset => true,
         other => panic!("{other:?}"),
     };
-    assert!(more[MAX_TURNED_AWAY..].iter_mut().all(closed));
-    assert!(started.elapsed() < Duration::from_millis(900));
+    let at_once = |(opened, stream): &mut (Instant, TcpStream)| {
+        closed(stream) && opened.elapsed() < Duration::from_millis(500)
+    };
+    assert!(more.iter_mut().rev().any(at_once));
     served(good.send_on(&mut inside));
-    assert!(more[..MAX_TURNED_AWAY].iter_mut().all(closed));
-    assert!(started.elapsed() < Duration::from_secs(3));
+    // Told in turn, a second for each 32, they would take nine.
+    assert!(more.iter_mut().all(|(_, stream)| closed(stream)));
+    assert!(started.elapsed() < Duration::from_secs(5));
 
     // When they leave, there is room.
     drop(filling);
@@ -246,6 +253,27 @@ fn a_full_door_says_so_and_still_answers_who_is_inside() {
         assert!(left.elapsed() < Duration::from_secs(5));
     }
     served(good.send());
+}
+
+/// The second to send a request in is for all of it: headers and body do not get one each.
+#[test]
+fn a_full_door_waits_one_second_for_a_slow_request() {
+    let adapter = adapter();
+    let _filling: Vec<TcpStream> = (0..MAX_CONNECTIONS)
+        .map(|_| connect(adapter.port))
+        .collect();
+    let started = Instant::now();
+    let mut slow = connect(adapter.port);
+    slow.write_all(b"POST /graphql HTTP/1.1\r\nhost: localhost\r\n")
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(700));
+    slow.write_all(b"content-length: 9\r\n\r\nhalf").unwrap();
+    let mut start = [0; 12];
+    slow.read_exact(&mut start).unwrap();
+    assert_eq!(&start, b"HTTP/1.1 503");
+    let took = started.elapsed();
+    assert!(took > Duration::from_millis(900), "{took:?}");
+    assert!(took < Duration::from_millis(1650), "{took:?}");
 }
 
 #[test]

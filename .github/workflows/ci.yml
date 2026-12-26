@@ -8,3 +8,33 @@ concurrency:
 jobs:
   ci:
     uses: ikigai-rs/.github/.github/workflows/rust.yml@main
+
+  # The adapter against the released gonk. The test is `#[ignore]`d everywhere else because it needs
+  # that program, so this job is what runs it, by name.
+  real-gonk:
+    name: real gonk (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      ASSET: ikigai-gonk-ledger-v0.28.2-aarch64-apple-darwin.tar.gz
+      URL: https://github.com/ikigai-rs/ikigai-gonk/releases/download/ledger-v0.28.2
+      # Written down here, so that a changed download fails and is not run.
+      SHA256: 7b58815cf101a9c7ecf0a2e65ca5ffab44733334169c91e15fa2e281937c7b25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Download gonk and check its digest
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/gonk"
+          cd "$RUNNER_TEMP/gonk"
+          curl --fail --location --silent --show-error --retry 3 --output "$ASSET" "$URL/$ASSET"
+          echo "$SHA256  $ASSET" | shasum -a 256 --check
+          tar -xzf "$ASSET" ikigai-gonk
+          echo "REAL_GONK=$PWD/ikigai-gonk" >> "$GITHUB_ENV"
+      - name: The real-gonk test
+        run: cargo test --locked --test real_gonk -- --ignored

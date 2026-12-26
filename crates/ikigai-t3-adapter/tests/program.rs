@@ -2,74 +2,25 @@
 
 mod common;
 
-use std::io::{BufRead, BufReader};
 use std::path::Path;
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Command};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use common::{connect, port_of, Call, Reply};
+use common::gonk_door::{write_bundle, Answer, GonkDoor};
+use common::program::{configure, key_new, listening, program, run, text, Serving, LAST};
+use common::{connect, Call, Reply};
 use ikigai_t3_adapter::document::{MAX_BRACKETS, MAX_TEXT, MAX_VALUES, MAX_VALUE_DEPTH};
+use ikigai_t3_adapter::quic::READ_LIMIT;
 use serde_json::{json, Value};
 
-fn program(home: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_ikigai-t3-adapter"));
-    command.arg("--config-home").arg(home);
-    command
-}
-
-fn run(home: &Path, words: &[&str]) -> Output {
-    program(home).args(words).output().unwrap()
-}
-
-fn text(bytes: &[u8]) -> String {
-    String::from_utf8(bytes.to_vec()).unwrap()
-}
-
-/// `key new`, giving back the key it printed.
-fn key_new(home: &Path) -> String {
-    let made = run(home, &["key", "new"]);
-    assert!(made.status.success(), "{}", text(&made.stderr));
-    text(&made.stdout).trim_end().to_string()
-}
-
-/// A running `serve`, stopped when the test ends.
-struct Serving {
-    child: Child,
-    port: u16,
-    banner: Vec<String>,
-    key: String,
-}
-
-impl Serving {
-    fn start(home: &Path) -> Serving {
-        std::fs::write(home.join("config.toml"), "t3-adapter.port = 0\n").unwrap();
-        let key = key_new(home);
-        let mut child = program(home)
-            .arg("serve")
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let lines = BufReader::new(child.stderr.take().unwrap()).lines();
-        let banner: Vec<String> = lines.map(Result::unwrap).take(5).collect();
-        let url = banner[1].strip_prefix("Listening at ").unwrap();
-        Serving {
-            port: port_of(url),
-            child,
-            banner,
-            key,
-        }
-    }
-
-    fn call(&self) -> Call {
-        Call::as_node_sends_it(self.port, &self.key)
-    }
-}
-
-impl Drop for Serving {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
+/// A certificate for a gonk that is not there.
+fn write_certificates(home: &Path) {
+    write_bundle(
+        home,
+        &ikigai_quic::generate(),
+        &ikigai_quic::generate().cert_pem,
+    );
 }
 
 #[cfg(unix)]
@@ -125,8 +76,9 @@ fn no_setting_opens_another_address() {
     for (line, says) in [
         (
             "t3-adapter.bind = \"0.0.0.0:0\"",
-            "`t3-adapter.bind` is not a setting of this program, which reads t3-adapter.port and \
-             t3-adapter.viewer. It always listens on 127.0.0.1, and no setting changes that.",
+            "`t3-adapter.bind` is not a setting of this program, which reads t3-adapter.port, \
+             t3-adapter.viewer, t3-adapter.gonk, t3-adapter.cert-dir and t3-adapter.server-cert. \
+             It always listens on 127.0.0.1, and no setting changes that.",
         ),
         (
             "t3-adapter.host = \"0.0.0.0\"",
@@ -164,6 +116,7 @@ fn it_does_not_start_without_a_key() {
 fn a_port_in_use_and_an_unknown_command_are_said_in_words() {
     let home = tempfile::tempdir().unwrap();
     key_new(home.path());
+    write_certificates(home.path());
     let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = taken.local_addr().unwrap().port();
     let config = format!("t3-adapter.port = {port}\n");
@@ -183,22 +136,347 @@ fn a_port_in_use_and_an_unknown_command_are_said_in_words() {
 }
 
 #[test]
-fn it_says_where_it_listens_which_t3_it_supports_and_what_is_missing() {
+fn it_says_which_gonk_which_ledgers_where_it_listens_and_which_t3() {
     let home = tempfile::tempdir().unwrap();
     let serving = Serving::start(home.path());
     let url = format!("http://127.0.0.1:{}/graphql", serving.port);
-    assert!(serving.banner[0].ends_with(", for T3 Code v0.1.17."));
-    assert_eq!(serving.banner[1], format!("Listening at {url}"));
+    let crt = home.path().join("t3-adapter/gonk/client.crt");
+    let fingerprint =
+        ikigai_quic::fingerprint_of_pem(&std::fs::read_to_string(&crt).unwrap()).unwrap();
+    let version = env!("CARGO_PKG_VERSION");
+    let said = [
+        format!("ikigai-t3-adapter {version}, for T3 Code v0.1.17."),
+        format!("gonk is at {}.", serving.gonk.address),
+        format!(
+            "The certificate is {}, with the fingerprint {fingerprint}.",
+            crt.display()
+        ),
+        no_codes(home.path()),
+        "T3 shows the ledger `my-app` as MYAPP.".to_string(),
+        format!("Listening at {url}"),
+        format!("Start T3's server with T3CODE_LINEAR_API_URL={url}"),
+    ];
+    assert_eq!(serving.banner[..7], said);
+    assert_eq!(serving.banner.len(), 8);
+    no_secret(&serving.banner.join("\n"), home.path(), Some(&serving.key));
+    let teams = serving.call().send().body["data"]["teams"].clone();
+    let my_app = json!({ "id": "my-app", "key": "MYAPP", "name": "my-app" });
+    assert_eq!(teams["nodes"], json!([my_app]));
+}
+
+/// Said at the first start, and at any start after the file was lost.
+fn no_codes(home: &Path) -> String {
+    format!(
+        "There is no codes file {}, so every ledger gets a new code. If T3 has shown your ledgers \
+         before, stop this program and bring the file back first.",
+        home.join("t3-adapter/codes.toml").display()
+    )
+}
+
+/// Neither key is in what was said: not T3's, and not a line of the certificate's.
+fn no_secret(said: &str, home: &Path, key: Option<&str>) {
+    let pem = std::fs::read_to_string(home.join("t3-adapter/gonk/client.key")).unwrap();
+    for line in pem.lines().chain(key) {
+        assert!(!said.contains(line), "{said}");
+    }
+}
+
+#[test]
+fn check_says_the_same_and_changes_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let mut gonk = GonkDoor::open(Answer::ledgers(&["my-app", "2026"]));
+    configure(home.path(), &gonk);
+    let codes = home.path().join("t3-adapter/codes.toml");
+    let check = || run(home.path(), &["check"]);
+
+    let good = check();
+    let said = text(&good.stderr);
+    assert!(good.status.success(), "{said}");
+    let lines: Vec<&str> = said.lines().collect();
+    assert!(lines[0].ends_with(", for T3 Code v0.1.17."));
+    assert_eq!(lines[1], format!("gonk is at {}.", gonk.address));
+    assert!(lines[2].starts_with("The certificate is "));
     assert_eq!(
-        serving.banner[2],
-        format!("Start T3's server with T3CODE_LINEAR_API_URL={url}")
+        lines[3..],
+        [
+            &no_codes(home.path()),
+            "T3 shows the ledger `my-app` as MYAPP.",
+            "`2026` is not shown: its name makes no code, because a code starts with a letter. \
+             Give it one with `ikigai-t3-adapter code set 2026 <CODE>`.",
+        ]
     );
-    assert!(serving.banner[3].starts_with("The key expires on "));
-    let not_yet = "This version of ikigai-t3-adapter cannot connect to gonk yet.";
-    assert_eq!(serving.banner[4], not_yet);
-    assert!(!serving.banner.concat().contains(&serving.key));
-    // T3 is told the same, and is not shown an empty list.
-    assert_eq!(serving.call().send().refusal(), not_yet);
+    assert!(good.stdout.is_empty());
+    no_secret(&said, home.path(), None);
+    assert!(!codes.exists());
+
+    // The one that is left out is not said to be missing from gonk.
+    gonk.says(Answer::ledgers(&["2026"]));
+    assert!(!text(&check().stderr).contains("no ledger yet"));
+
+    gonk.says(Answer::ledgers(&[]));
+    assert!(text(&check().stderr).ends_with(
+        "T3 shows no ledger yet. gonk lists a ledger once something is filed in it and this \
+         certificate may read it.\n"
+    ));
+
+    gonk.stop();
+    let down = check();
+    assert_eq!(down.status.code(), Some(1));
+    let said = text(&down.stderr);
+    assert!(said.contains("gonk is at "), "{said}");
+    assert!(said.lines().last().unwrap().starts_with("gonk "), "{said}");
+}
+
+#[test]
+fn a_collision_stops_the_start_until_a_code_is_set() {
+    let home = tempfile::tempdir().unwrap();
+    let gonk = GonkDoor::open(Answer::ledgers(&["my-app", "my_app", "2026"]));
+    configure(home.path(), &gonk);
+    key_new(home.path());
+    let collision = "`my-app` and `my_app` are not shown: their names make the same code, MYAPP. \
+                     Give one of them another with `ikigai-t3-adapter code set my-app <CODE>`.\n";
+    for command in ["serve", "check"] {
+        let refused = run(home.path(), &[command]);
+        assert_eq!(refused.status.code(), Some(1));
+        let said = text(&refused.stderr);
+        assert!(said.ends_with(collision), "{said}");
+        assert!(!said.contains("Listening"), "{said}");
+    }
+
+    let set = |ledger: &str, code: &str| {
+        let done = run(home.path(), &["code", "set", ledger, code]);
+        (done.status.code().unwrap(), text(&done.stderr))
+    };
+    let shows = "T3 shows the ledger `my_app` as APP from its next query on.\n";
+    assert_eq!(set("my_app", "app"), (0, shows.to_string()));
+    let already = "The ledger `my_app` has the code APP already.\n";
+    assert_eq!(set("my_app", "APP"), (0, already.to_string()));
+    let unknown = "gonk lists no ledger named `my-ap` for this certificate, so no code was set.\n";
+    assert_eq!(set("my-ap", "MA"), (1, unknown.to_string()));
+    assert_eq!(set("my-app", "APP").0, 1);
+    assert_eq!(set("my-app", "1").0, 1);
+    let short = run(home.path(), &["code", "set", "my-app"]);
+    assert_eq!(short.status.code(), Some(2));
+    let needs = "`code set` needs a ledger and a code, as in `code set my-app APP`.\n";
+    assert!(text(&short.stderr).starts_with(needs));
+
+    let serving = Serving::over(home.path(), gonk);
+    let key_of = |n: usize| {
+        let answer = serving.call().send();
+        answer.body["data"]["teams"]["nodes"][n]["key"].clone()
+    };
+    assert_eq!([key_of(0), key_of(1)], [json!("APP"), json!("MYAPP")]);
+    // A code set while it runs is used at the next query.
+    assert_eq!(set("2026", "Y2026").0, 0);
+    assert_eq!(key_of(2), json!("Y2026"));
+}
+
+#[test]
+fn commands_at_the_same_time_lose_no_code() {
+    let home = tempfile::tempdir().unwrap();
+    let ledgers: Vec<String> = (0..8).map(|n| format!("{n}")).collect();
+    let names: Vec<&str> = ledgers.iter().map(String::as_str).collect();
+    let gonk = GonkDoor::open(Answer::ledgers(&names));
+    configure(home.path(), &gonk);
+    let running: Vec<Child> = names
+        .iter()
+        .map(|name| {
+            let mut command = program(home.path());
+            command.args(["code", "set", name, &format!("L{name}")]);
+            command.spawn().unwrap()
+        })
+        .collect();
+    for mut child in running {
+        assert!(child.wait().unwrap().success());
+    }
+    let kept = std::fs::read_to_string(home.path().join("t3-adapter/codes.toml")).unwrap();
+    for name in names {
+        assert!(kept.contains(&format!("{name} = \"L{name}\"\n")), "{kept}");
+    }
+}
+
+#[test]
+fn a_ledger_that_collides_while_it_runs_is_said_once_and_the_rest_is_served() {
+    let home = tempfile::tempdir().unwrap();
+    let serving = Serving::start(home.path());
+    let later = Answer::ledgers(&["a-b", "ab", "my-app", "x;y"]);
+    serving.gonk.says(later);
+    for _ in 0..3 {
+        let reply = serving.call().send();
+        let nodes = &reply.body["data"]["teams"]["nodes"];
+        assert_eq!(nodes.as_array().unwrap().len(), 1, "{}", reply.body);
+        assert_eq!(nodes[0]["key"], "MYAPP");
+    }
+    let said: Vec<String> = serving.later.try_iter().collect();
+    assert_eq!(
+        said,
+        [
+            "`a-b` and `ab` are not shown: their names make the same code, AB. Give one of them \
+             another with `ikigai-t3-adapter code set a-b <CODE>`.",
+            "gonk lists a ledger named `x;y`, which is not shown: this version of \
+             ikigai-t3-adapter does not know such a name.",
+        ]
+    );
+}
+
+#[test]
+fn codes_that_go_missing_while_it_runs_are_not_given_again() {
+    let home = tempfile::tempdir().unwrap();
+    let gonk = GonkDoor::open(Answer::ledgers(&["my-app"]));
+    configure(home.path(), &gonk);
+    let set = run(home.path(), &["code", "set", "my-app", "APP"]);
+    assert!(set.status.success());
+    let serving = Serving::over(home.path(), gonk);
+    assert!(!serving.banner.contains(&no_codes(home.path())));
+    let codes = home.path().join("t3-adapter/codes.toml");
+    let kept = std::fs::read(&codes).unwrap();
+
+    std::fs::remove_file(&codes).unwrap();
+    serving.gonk.says(Answer::ledgers(&["my-app", "app"]));
+    let sentence = format!(
+        "The codes file {} no longer says that APP is the code of `my-app`, which it said before. \
+         Nothing was written. Bring the file back. If it is back already, start this program \
+         again. Without the file, ledgers may get other codes, and T3 may show one ledger for \
+         another.",
+        codes.display()
+    );
+    let reply = serving.call().send();
+    assert_eq!((reply.status, reply.refusal()), (200, &sentence[..]));
+    assert!(!codes.exists());
+
+    std::fs::write(&codes, kept).unwrap();
+    let reply = serving.call().send();
+    let nodes = &reply.body["data"]["teams"]["nodes"];
+    assert_eq!(nodes.as_array().unwrap().len(), 1, "{}", reply.body);
+    assert_eq!(nodes[0]["key"], "APP");
+    assert_eq!(nodes[0]["name"], "my-app");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_new_ledger_whose_code_cannot_be_written_hides_no_other() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let serving = Serving::start(home.path());
+    let folder = home.path().join("t3-adapter");
+    let allow = |mode| std::fs::set_permissions(&folder, PermissionsExt::from_mode(mode)).unwrap();
+    allow(0o500);
+    serving.gonk.says(Answer::ledgers(&["my-app", "new"]));
+    for _ in 0..3 {
+        let reply = serving.call().send();
+        let nodes = &reply.body["data"]["teams"]["nodes"];
+        assert_eq!(nodes.as_array().unwrap().len(), 1, "{}", reply.body);
+        assert_eq!(nodes[0]["key"], "MYAPP");
+    }
+    allow(0o700);
+    let reply = serving.call().send();
+    assert_eq!(reply.body["data"]["teams"]["nodes"][1]["key"], "NEW");
+    let said: Vec<String> = serving.later.try_iter().collect();
+    let sentence = format!(
+        "`new` is not shown, because a new code must be written down first. {} could not be \
+         written: permission denied.",
+        folder.join("codes.toml").display()
+    );
+    assert_eq!(said, [sentence]);
+}
+
+#[test]
+fn it_starts_without_gonk_and_finds_it_later() {
+    let home = tempfile::tempdir().unwrap();
+    let mut gonk = GonkDoor::open(Answer::ledgers(&["my-app"]));
+    gonk.stop();
+    let mut serving = Serving::over(home.path(), gonk);
+    let missing = &serving.banner[4];
+    assert!(missing.starts_with("gonk "), "{missing}");
+    assert!(
+        missing.ends_with(" T3's next query tries again."),
+        "{missing}"
+    );
+    // T3 is told why, not shown an empty list, and not told that its key is wrong.
+    let reply = serving.call().send();
+    assert_eq!(reply.status, 200);
+    assert!(missing.starts_with(reply.refusal()), "{reply:?}");
+    assert!(!home.path().join("t3-adapter/codes.toml").exists());
+
+    serving.gonk.start();
+    let reply = serving.call().send();
+    assert_eq!(reply.body["data"]["teams"]["nodes"][0]["key"], "MYAPP");
+}
+
+/// It is let in and may ask nothing. No limit of the connection's own ends that wait.
+#[test]
+fn a_gonk_that_allows_no_call_holds_up_neither_the_start_nor_t3() {
+    let home = tempfile::tempdir().unwrap();
+    let mut gonk = GonkDoor::open(Answer::ledgers(&["my-app"]));
+    let _closed = gonk.allow_no_call();
+    let started = Instant::now();
+    let serving = Serving::over(home.path(), gonk);
+    let silent = format!(
+        "gonk did not answer at {}. Check that it is running there, then try again.",
+        serving.gonk.address
+    );
+    assert_eq!(
+        serving.banner[4],
+        format!("{silent} T3's next query tries again.")
+    );
+    assert_eq!(serving.call().send().refusal(), silent);
+    let took = started.elapsed();
+    assert!(took < READ_LIMIT * 2 + Duration::from_secs(4), "{took:?}");
+}
+
+#[test]
+fn a_damaged_codes_file_or_a_missing_certificate_stops_the_start() {
+    let home = tempfile::tempdir().unwrap();
+    let gonk = GonkDoor::open(Answer::ledgers(&["my-app"]));
+    configure(home.path(), &gonk);
+    key_new(home.path());
+    let codes = home.path().join("t3-adapter/codes.toml");
+    std::fs::write(&codes, "format = 1\n[codes]\na = \"X\"\nb = \"X\"\n").unwrap();
+    let damaged = format!(
+        "The codes file {} cannot be used: it gives X to two ledgers. It was left as it is. \
+         Correct it or bring back a copy. Without it, a ledger may get another code than the one \
+         in T3's issue keys.\n",
+        codes.display()
+    );
+    for command in ["serve", "check"] {
+        let refused = run(home.path(), &[command]);
+        assert_eq!(refused.status.code(), Some(1));
+        let said = text(&refused.stderr);
+        assert!(said.ends_with(&damaged), "{said}");
+    }
+    assert_eq!(gonk.asked(), 0);
+
+    std::fs::remove_dir_all(home.path().join("t3-adapter/gonk")).unwrap();
+    let refused = run(home.path(), &["serve"]);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(text(&refused.stderr).starts_with("There is no "));
+}
+
+/// A read that gonk never answers holds a thread of the program, and must not hold the program.
+#[cfg(unix)]
+#[test]
+fn it_stops_when_it_is_told_to_even_during_a_read() {
+    let home = tempfile::tempdir().unwrap();
+    let mut serving = Serving::start(home.path());
+    let hang = Answer::Silence(Duration::from_secs(5));
+    serving.gonk.says(hang);
+    let asked = serving.gonk.asked();
+    let call = serving.call();
+    let waiting = std::thread::spawn(move || {
+        // The answer never comes, because the program is gone.
+        let _ = std::panic::catch_unwind(|| call.send());
+    });
+    let started = Instant::now();
+    while serving.gonk.asked() == asked {
+        assert!(started.elapsed() < Duration::from_secs(8));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let told = Instant::now();
+    let pid = serving.child.id().to_string();
+    assert!(Command::new("kill").arg(pid).status().unwrap().success());
+    serving.child.wait().unwrap();
+    assert!(told.elapsed() < Duration::from_secs(1));
+    waiting.join().unwrap();
 }
 
 /// The parser recurses on a worker's 2 MiB stack, and an overflow aborts the process. So the
@@ -357,7 +635,8 @@ fn variables_that_nest_or_multiply_are_refused_before_they_are_written_out() {
 #[test]
 fn running_out_of_open_files_is_said_once_and_never_blamed_on_the_key() {
     let home = tempfile::tempdir().unwrap();
-    std::fs::write(home.path().join("config.toml"), "t3-adapter.port = 0\n").unwrap();
+    let gonk = GonkDoor::open(Answer::ledgers(&["my-app"]));
+    configure(home.path(), &gonk);
     let key = key_new(home.path());
     let log = home.path().join("log");
     // Fewer open files than the connections it would serve.
@@ -372,19 +651,21 @@ fn running_out_of_open_files_is_said_once_and_never_blamed_on_the_key() {
         .spawn()
         .unwrap();
     let mut serving = Serving {
+        gonk,
         child,
         port: 0,
         banner: Vec::new(),
+        later: mpsc::channel().1,
         key,
     };
     let said = || std::fs::read_to_string(&log).unwrap();
     let started = Instant::now();
-    while said().lines().count() < 5 {
+    while !said().contains(LAST) {
         assert!(started.elapsed() < Duration::from_secs(8), "{}", said());
         std::thread::sleep(Duration::from_millis(20));
     }
-    let url = said().lines().nth(1).unwrap().to_string();
-    serving.port = port_of(url.strip_prefix("Listening at ").unwrap());
+    serving.banner = said().lines().map(str::to_string).collect();
+    serving.port = listening(&serving.banner);
 
     let good = serving.call().with_length();
     let mut inside = connect(serving.port);
@@ -408,7 +689,7 @@ fn running_out_of_open_files_is_said_once_and_never_blamed_on_the_key() {
     // It is tried again five times a second.
     std::thread::sleep(Duration::from_secs(1));
     let lines = said();
-    let failed: Vec<_> = lines.lines().skip(5).collect();
+    let failed: Vec<_> = lines.lines().skip(serving.banner.len()).collect();
     assert_eq!(failed.len(), 1, "{lines}");
     assert!(failed[0].starts_with("A connection could not be accepted: "));
     assert!(failed[0].ends_with(". This is said once, until a minute passes without it."));

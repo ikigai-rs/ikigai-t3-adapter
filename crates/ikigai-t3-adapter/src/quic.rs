@@ -1,0 +1,330 @@
+//! The connection to gonk: QUIC, with a client certificate that gonk enrolled for this program.
+//!
+//! gonk decides what the certificate may read. This program never uses the owner's socket, which
+//! would carry the owner's whole authority, and it asks for nothing but reads.
+
+use std::fmt::Display;
+use std::io::{ErrorKind, Read};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use ikigai_core::{ArgRef, Capability, Error, Iri, Request, Verb};
+use ikigai_quic::{Identity, QuicResolver};
+use serde::Deserialize;
+use tokio::sync::Semaphore;
+
+use crate::gonk::{GonkError, Inventory};
+use crate::schema::MAX_READS;
+use crate::text::brief;
+
+/// How long one read of gonk may take, connecting and the wait for a place included. T3 v0.1.17 sets no limit of its own
+/// on a call (`LinearApi.ts`, lines 245 to 263), so the first to give up there is Node's `fetch`,
+/// after 300 seconds without an answer.
+pub const READ_LIMIT: Duration = Duration::from_secs(10);
+
+/// The largest answer read. A ledger takes about 200 bytes of it, and T3 shows 250.
+pub const MAX_ANSWER: usize = 1024 * 1024;
+
+/// How `ikigai-quic` says that the server's certificate is not the pinned one. It has no kind of
+/// its own; if the words change, the sentence is the general one.
+const ANOTHER_GONK: &str = "server certificate does not match the pinned certificate";
+
+/// The version of gonk's JSON this program reads. gonk adds fields without changing it.
+const SCHEMA: u32 = 1;
+
+/// Where the certificates are. The folder is laid out as `ikigai-gonk client add` writes it.
+#[derive(Debug, Clone)]
+pub struct CertificateFiles {
+    /// Holds `client.crt` and `client.key`.
+    pub dir: PathBuf,
+    /// The certificate gonk must present.
+    pub server: PathBuf,
+}
+
+/// This program's certificate and private key, and gonk's certificate.
+pub struct Certificate {
+    identity: Identity,
+    server: String,
+    /// What gonk knows this program by: the SHA-256 of its certificate.
+    pub fingerprint: String,
+}
+
+impl CertificateFiles {
+    pub fn client(&self) -> PathBuf {
+        self.dir.join("client.crt")
+    }
+
+    /// Reads the three files and checks that they can be used together.
+    pub fn load(&self) -> Result<Certificate, String> {
+        let cert_pem = self.read(&self.client(), false)?;
+        let key_pem = self.read(&self.dir.join("client.key"), true)?;
+        let server = self.read(&self.server, false)?;
+        let unusable = |e: std::io::Error| {
+            format!(
+                "The certificate in {} cannot be used with gonk's in {}: {e}.",
+                self.dir.display(),
+                self.server.display()
+            )
+        };
+        let fingerprint = ikigai_quic::fingerprint_of_pem(&cert_pem).map_err(unusable)?;
+        let identity = Identity { cert_pem, key_pem };
+        // Built only to see that it can be: a key that is not the certificate's fails here, and
+        // not later as a gonk that could not be reached.
+        ikigai_quic::pinned_https_client_tls_presenting(&server, &identity).map_err(unusable)?;
+        Ok(Certificate {
+            identity,
+            server,
+            fingerprint,
+        })
+    }
+
+    fn read(&self, path: &Path, private: bool) -> Result<String, String> {
+        let shown = path.display();
+        let failed = |e: std::io::Error| match e.kind() {
+            std::io::ErrorKind::NotFound => format!(
+                "There is no {shown}, which this program needs to sign in to gonk. On gonk's \
+                 machine, run `ikigai-gonk client add t3-adapter --ledger <ledger>=read` and \
+                 restart gonk. Then copy the folder it made to {}.",
+                self.dir.display()
+            ),
+            _ => format!("{shown} could not be read: {e}."),
+        };
+        let mut file = std::fs::File::open(path).map_err(failed)?;
+        if private && others_can_open(&file).map_err(failed)? {
+            return Err(format!(
+                "Other people on this machine can open the private key {shown}. Make it yours \
+                 alone with `chmod 600`."
+            ));
+        }
+        let mut text = String::new();
+        file.read_to_string(&mut text).map_err(failed)?;
+        Ok(text)
+    }
+}
+
+/// Asked of the open file, so it is the file that is read.
+#[cfg(unix)]
+fn others_can_open(file: &std::fs::File) -> std::io::Result<bool> {
+    use std::os::unix::fs::PermissionsExt;
+    Ok(file.metadata()?.permissions().mode() & 0o077 != 0)
+}
+
+/// Elsewhere the folder's own access list governs.
+#[cfg(not(unix))]
+fn others_can_open(_: &std::fs::File) -> std::io::Result<bool> {
+    Ok(false)
+}
+
+/// gonk over QUIC, on a new connection for each read.
+///
+/// gonk gives an open connection no more than it had when it was opened, so a ledger added to the
+/// grant would not show on one that was kept. A new one also finds a gonk that was restarted, and
+/// certificates that were replaced.
+#[derive(Clone)]
+pub struct QuicGonk {
+    address: SocketAddr,
+    files: CertificateFiles,
+    limit: Duration,
+    /// One for each connection that may be open.
+    places: Arc<Semaphore>,
+}
+
+impl QuicGonk {
+    pub fn new(address: SocketAddr, files: CertificateFiles) -> QuicGonk {
+        QuicGonk::with_limit(address, files, READ_LIMIT)
+    }
+
+    /// [`new`](Self::new) with another [`READ_LIMIT`], for a test that cannot wait that long.
+    pub fn with_limit(address: SocketAddr, files: CertificateFiles, limit: Duration) -> QuicGonk {
+        QuicGonk {
+            address,
+            files,
+            limit,
+            places: Arc::new(Semaphore::new(MAX_READS)),
+        }
+    }
+
+    /// Reads one resource as JSON.
+    ///
+    /// `ikigai-quic` can limit each wait for a part of the answer, but not the whole, and not the
+    /// wait for gonk to allow a call at all. So the read has a thread of its own, and the limit is
+    /// how long that is waited for. The thread keeps its place until its connection is closed, so
+    /// reads that never end cannot pile up.
+    fn source(&self, iri: &'static str) -> Result<Vec<u8>, GonkError> {
+        let until = Instant::now() + self.limit;
+        let place = loop {
+            match Arc::clone(&self.places).try_acquire_owned() {
+                Ok(place) => break place,
+                Err(_) if Instant::now() >= until => return Err(self.silent()),
+                Err(_) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        };
+        let (tell, told) = mpsc::channel();
+        let gonk = self.clone();
+        std::thread::spawn(move || {
+            let _place = place;
+            match gonk.connect() {
+                // Told before the connection is dropped, because closing it takes about 80 ms.
+                Ok(connection) => {
+                    let connection = connection.with_call_timeout(Some(left(until)));
+                    let _ = tell.send(gonk.ask(&connection, iri, until));
+                }
+                Err(why) => {
+                    let _ = tell.send(Err(why));
+                }
+            }
+        });
+        told.recv_timeout(left(until)).unwrap_or_else(|e| match e {
+            RecvTimeoutError::Timeout => Err(self.silent()),
+            RecvTimeoutError::Disconnected => {
+                Err(GonkError("Reading the ledgers from gonk failed.".into()))
+            }
+        })
+    }
+
+    /// This is the only place a request to gonk is made, and it is a read.
+    fn ask(
+        &self,
+        connection: &QuicResolver,
+        iri: &str,
+        until: Instant,
+    ) -> Result<Vec<u8>, GonkError> {
+        let iri = Iri::parse(iri).map_err(|e| self.answered(&e))?;
+        let request = Request::new(Verb::Source, iri)
+            .with_arg("as", ArgRef::Inline(b"application/json".to_vec()));
+        // Asking with every authority is asking with what gonk granted the certificate: gonk
+        // answers under the narrower of the two.
+        let mut answer = connection
+            .issue_streamed(request, &Capability::root(), &Default::default(), None)
+            .map_err(|e| self.failed(&e))?;
+        let mut bytes = Vec::new();
+        let mut part = vec![0; 64 * 1024];
+        loop {
+            match answer.read(&mut part) {
+                Ok(0) => return Ok(bytes),
+                Ok(length) => bytes.extend_from_slice(&part[..length]),
+                Err(e) if e.kind() == ErrorKind::TimedOut => return Err(self.silent()),
+                Err(e) => return Err(self.answered(&e)),
+            }
+            if bytes.len() > MAX_ANSWER {
+                // Dropping the answer tells gonk to stop sending it.
+                return Err(GonkError(format!(
+                    "gonk's answer is larger than {} KiB, the most this adapter reads.",
+                    MAX_ANSWER / 1024
+                )));
+            }
+            if Instant::now() >= until {
+                // Nobody waits any more, so an answer that drips in gives its place back.
+                return Err(self.silent());
+            }
+        }
+    }
+
+    /// `ikigai-quic` gives up connecting after 5 seconds.
+    fn connect(&self) -> Result<QuicResolver, GonkError> {
+        let with = self.files.load().map_err(GonkError)?;
+        ikigai_quic::connect_with(self.address, &with.identity, &with.server, self.limit).map_err(
+            |e| match e.kind() {
+                ErrorKind::TimedOut => self.silent(),
+                ErrorKind::PermissionDenied => self.refused(&e),
+                _ if e.to_string().contains(ANOTHER_GONK) => self.changed(),
+                _ => self.unreachable(&e),
+            },
+        )
+    }
+
+    fn failed(&self, e: &Error) -> GonkError {
+        match e {
+            Error::Timeout(_) => self.silent(),
+            Error::Denied(_) => self.refused(e),
+            Error::Unavailable(_) => self.unreachable(e),
+            _ => self.answered(e),
+        }
+    }
+
+    fn silent(&self) -> GonkError {
+        GonkError(format!(
+            "gonk did not answer at {}. Check that it is running there, then try again.",
+            self.address
+        ))
+    }
+
+    fn unreachable(&self, e: &dyn Display) -> GonkError {
+        GonkError(format!(
+            "gonk could not be reached at {}: {}. Check that it is running there, and that it was \
+             restarted after `ikigai-gonk client add`.",
+            self.address,
+            reason(e)
+        ))
+    }
+
+    fn changed(&self) -> GonkError {
+        GonkError(format!(
+            "What answers at {} is not the gonk this adapter knows: its certificate is not the one \
+             in {}. If gonk got a new certificate, copy its `server.crt` there again.",
+            self.address,
+            self.files.server.display()
+        ))
+    }
+
+    fn refused(&self, e: &dyn Display) -> GonkError {
+        GonkError(format!(
+            "gonk at {} refused this adapter: {}. On gonk's machine, `ikigai-gonk client list` \
+             names the grant of this certificate, and `gonk/grants.json` in gonk's config home has \
+             the ledgers of each grant.",
+            self.address,
+            reason(e)
+        ))
+    }
+
+    fn answered(&self, e: &dyn Display) -> GonkError {
+        GonkError(format!(
+            "gonk at {} answered with an error: {}.",
+            self.address,
+            reason(e)
+        ))
+    }
+}
+
+fn left(until: Instant) -> Duration {
+    until.saturating_duration_since(Instant::now())
+}
+
+/// Somebody else's sentence, to stand inside one of ours.
+fn reason(e: &dyn Display) -> String {
+    brief(e.to_string().trim_end_matches('.'))
+}
+
+/// gonk's list of ledgers, as much of it as this program uses. `ikigai_ledger::json` has the whole
+/// type; it is not used for the reason `codes::is_ledger_name` gives.
+#[derive(Deserialize)]
+struct LedgersDocument {
+    schema: u32,
+    ledgers: Vec<Ledger>,
+}
+
+#[derive(Deserialize)]
+struct Ledger {
+    name: String,
+}
+
+impl Inventory for QuicGonk {
+    fn names(&self) -> Result<Vec<String>, GonkError> {
+        let answer = self.source("urn:iki:ledger:ledgers")?;
+        let unreadable = |why: String| {
+            GonkError(format!(
+                "gonk's list of ledgers cannot be read: {why}. This version of ikigai-t3-adapter \
+                 may be too old for that gonk."
+            ))
+        };
+        let list: LedgersDocument =
+            serde_json::from_slice(&answer).map_err(|e| unreadable(reason(&e)))?;
+        if list.schema != SCHEMA {
+            return Err(unreadable(format!("it is in format {}", list.schema)));
+        }
+        Ok(list.ledgers.into_iter().map(|ledger| ledger.name).collect())
+    }
+}

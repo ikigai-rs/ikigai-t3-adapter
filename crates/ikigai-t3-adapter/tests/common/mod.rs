@@ -2,7 +2,9 @@
 #![allow(dead_code)] // Each test file uses the part it needs.
 
 pub mod generated;
+pub mod gonk_door;
 pub mod operations;
+pub mod program;
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -14,6 +16,7 @@ use std::time::Duration;
 use ikigai_t3_adapter::door::Door;
 use ikigai_t3_adapter::gonk::{Gonk, GonkError, Team};
 use ikigai_t3_adapter::key::KeyFile;
+use ikigai_t3_adapter::quic::READ_LIMIT;
 use ikigai_t3_adapter::{schema, SUPPORTED_T3};
 use jiff::Timestamp;
 
@@ -29,6 +32,13 @@ pub fn pinned(file: &str) -> PathBuf {
 pub struct FakeGonk {
     pub teams: Result<Vec<Team>, GonkError>,
     pub asked: AtomicUsize,
+    /// How long each read blocks.
+    pub takes: Duration,
+    /// How long the schema waits for a read.
+    pub patience: Duration,
+    /// Reads going on now, and the most there were at once.
+    pub reading: AtomicUsize,
+    pub most: AtomicUsize,
 }
 
 impl FakeGonk {
@@ -42,6 +52,10 @@ impl FakeGonk {
                 })
                 .collect()),
             asked: AtomicUsize::new(0),
+            takes: Duration::ZERO,
+            patience: schema::PATIENCE,
+            reading: AtomicUsize::new(0),
+            most: AtomicUsize::new(0),
         }
     }
 }
@@ -49,6 +63,10 @@ impl FakeGonk {
 impl Gonk for FakeGonk {
     fn teams(&self) -> Result<Vec<Team>, GonkError> {
         self.asked.fetch_add(1, Ordering::SeqCst);
+        let reading = self.reading.fetch_add(1, Ordering::SeqCst) + 1;
+        self.most.fetch_max(reading, Ordering::SeqCst);
+        std::thread::sleep(self.takes);
+        self.reading.fetch_sub(1, Ordering::SeqCst);
         self.teams.clone()
     }
 }
@@ -72,12 +90,17 @@ impl Adapter {
         let keys = KeyFile::in_home(home.path());
         let key = keys.replace(made).unwrap().key;
         let gonk = Arc::new(gonk);
-        let schema = schema::schema(gonk.clone(), "robin".to_string());
+        let schema = schema::schema_with_patience(gonk.clone(), "robin".to_string(), gonk.patience);
         let (tell, told) = mpsc::channel();
         let served_keys = keys.clone();
         // The thread ends with the test process.
         std::thread::spawn(move || {
-            let runtime = tokio::runtime::Runtime::new().unwrap();
+            // One async worker, so that anything that blocks it stops every other answer.
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap();
             runtime.block_on(async {
                 let door = Door::open(0).await.unwrap();
                 tell.send(port_of(&door.url())).unwrap();
@@ -107,7 +130,8 @@ pub fn port_of(url: &str) -> u16 {
 /// A connection that has said nothing yet.
 pub fn connect(port: u16) -> TcpStream {
     let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    let patience = Some(Duration::from_secs(8));
+    // Longer than a read of gonk may take.
+    let patience = Some(READ_LIMIT * 2);
     stream.set_read_timeout(patience).unwrap();
     stream
 }

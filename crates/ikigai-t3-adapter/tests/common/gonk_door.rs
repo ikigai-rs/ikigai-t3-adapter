@@ -1,0 +1,276 @@
+//! A QUIC door that stands in for gonk's: `ikigai-quic`'s own server, over a list of ledgers the
+//! test writes. The real gonk is in `tests/real_gonk.rs`.
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use ikigai_core::{
+    Body, Bytes, Capability, Endpoint, EndpointSpace, Error, Exact, Invocation, Kernel, ReprType,
+    Representation, Verb,
+};
+use ikigai_quic::{Admission, Drain, Identity, Session};
+use ikigai_t3_adapter::quic::CertificateFiles;
+
+/// What the door says when it is asked for its ledgers.
+#[derive(Clone)]
+pub enum Answer {
+    Text(String),
+    Denied(String),
+    /// Says nothing for this long, then lists no ledger.
+    Silence(Duration),
+    /// Sends spaces, this many at a time with a pause between, for longer than anyone should wait:
+    /// it ends after 20 seconds, so that a test that waits for it fails.
+    Endless(usize, Duration),
+}
+
+impl Answer {
+    pub fn ledgers(names: &[&str]) -> Answer {
+        let rows: Vec<_> = names
+            .iter()
+            .map(|name| serde_json::json!({ "name": name, "open": 1, "a later field": [] }))
+            .collect();
+        Answer::Text(serde_json::json!({ "schema": 1, "ledgers": rows }).to_string())
+    }
+}
+
+pub struct GonkDoor {
+    pub address: SocketAddr,
+    pub answer: Arc<Mutex<Answer>>,
+    pub asked: Arc<AtomicUsize>,
+    /// Connections opened.
+    pub opened: Arc<AtomicUsize>,
+    /// Bytes of an endless answer.
+    pub sent: Arc<AtomicU64>,
+    server: Identity,
+    client: Identity,
+    serving: Option<(Drain, JoinHandle<()>)>,
+}
+
+impl GonkDoor {
+    /// Opens a door on a free port that admits one certificate.
+    pub fn open(answer: Answer) -> GonkDoor {
+        let mut door = GonkDoor {
+            address: "127.0.0.1:0".parse().unwrap(),
+            answer: Arc::new(Mutex::new(answer)),
+            asked: Arc::default(),
+            opened: Arc::default(),
+            sent: Arc::default(),
+            server: ikigai_quic::generate(),
+            client: ikigai_quic::generate(),
+            serving: None,
+        };
+        door.start();
+        door
+    }
+
+    pub fn says(&self, answer: Answer) {
+        *self.answer.lock().unwrap() = answer;
+    }
+
+    pub fn asked(&self) -> usize {
+        self.asked.load(Ordering::SeqCst)
+    }
+
+    /// Serves at the address it had before, with the identity it had before.
+    pub fn start(&mut self) {
+        let started = Instant::now();
+        let socket = loop {
+            match ikigai_quic::bind(self.address) {
+                Ok(socket) => break socket,
+                Err(e) if started.elapsed() > Duration::from_secs(5) => panic!("{e}"),
+                Err(_) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        };
+        self.address = socket.local_addr().unwrap();
+        let ledgers = Ledgers {
+            answer: Arc::clone(&self.answer),
+            asked: Arc::clone(&self.asked),
+            sent: Arc::clone(&self.sent),
+        };
+        let opened = Arc::clone(&self.opened);
+        let kernel = Kernel::new(Arc::new(
+            EndpointSpace::new().bind(Exact::new("urn:iki:ledger:ledgers"), ledgers),
+        ));
+        let drain = Drain::new();
+        let (stop, server) = (drain.clone(), copy(&self.server));
+        let admitted = [self.client.cert_pem.clone()];
+        let (tell, told) = mpsc::channel();
+        let serving = std::thread::spawn(move || {
+            tell.send(()).unwrap();
+            let session = move |_: &_| {
+                opened.fetch_add(1, Ordering::SeqCst);
+                Some(Session {
+                    capability: Capability::root(),
+                    file_segment: String::new(),
+                    principal: None,
+                })
+            };
+            let _ = ikigai_quic::serve_draining_on(
+                Arc::new(kernel),
+                socket,
+                &server,
+                Admission::Pinned(&admitted),
+                Arc::new(session),
+                Duration::from_secs(60),
+                None,
+                &stop,
+            );
+        });
+        told.recv().unwrap();
+        self.serving = Some((drain, serving));
+    }
+
+    pub fn stop(&mut self) {
+        if let Some((drain, serving)) = self.serving.take() {
+            drain.trigger(Duration::from_millis(200));
+            serving.join().unwrap();
+        }
+    }
+
+    /// Puts a door in this one's place, with its certificate, that lets everybody in and lets
+    /// nobody ask anything.
+    pub fn allow_no_call(&mut self) -> NoCall {
+        self.stop();
+        let mut tls = ikigai_quic::https_server_tls(&self.server).unwrap();
+        // The newest first: a call in an older version has a limit of its own.
+        tls.alpn_protocols = (7..=11)
+            .rev()
+            .map(|n| format!("ikigai/{n}").into())
+            .collect();
+        let tls = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
+        let mut config = quinn::ServerConfig::with_crypto(Arc::new(tls));
+        let mut transport = quinn::TransportConfig::default();
+        transport.max_concurrent_bidi_streams(0u32.into());
+        // Without this the connection counts as idle after a while, and that ends the wait.
+        transport.keep_alive_interval(Some(Duration::from_millis(100)));
+        config.transport_config(Arc::new(transport));
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _inside = runtime.enter();
+        let endpoint = quinn::Endpoint::server(config, self.address).unwrap();
+        let opened = Arc::new(AtomicUsize::new(0));
+        let (door, count) = (endpoint.clone(), Arc::clone(&opened));
+        runtime.spawn(async move {
+            let mut held = Vec::new();
+            while let Some(connecting) = door.accept().await {
+                held.push(connecting.await.unwrap());
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        drop(_inside);
+        NoCall {
+            opened,
+            endpoint,
+            runtime,
+        }
+    }
+
+    /// Writes the folder `ikigai-gonk client add` would, and gives back where it is.
+    pub fn enroll(&self, home: &Path) -> CertificateFiles {
+        write_bundle(home, &self.client, &self.server.cert_pem)
+    }
+
+    /// The settings that lead to this door.
+    pub fn settings(&self) -> String {
+        format!("t3-adapter.gonk = \"{}\"\n", self.address)
+    }
+}
+
+pub struct NoCall {
+    opened: Arc<AtomicUsize>,
+    endpoint: quinn::Endpoint,
+    runtime: tokio::runtime::Runtime,
+}
+
+impl NoCall {
+    pub fn opened(&self) -> usize {
+        self.opened.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for NoCall {
+    fn drop(&mut self) {
+        self.endpoint.close(0u32.into(), b"");
+        self.runtime.block_on(self.endpoint.wait_idle());
+    }
+}
+
+struct Ledgers {
+    answer: Arc<Mutex<Answer>>,
+    asked: Arc<AtomicUsize>,
+    sent: Arc<AtomicU64>,
+}
+
+#[async_trait]
+impl Endpoint for Ledgers {
+    async fn invoke(&self, _: &Invocation<'_>) -> Result<Representation, Error> {
+        unreachable!("the door asks for a body")
+    }
+
+    async fn invoke_body(&self, call: &Invocation<'_>) -> Result<Representation<Body>, Error> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(call.request.verb, Verb::Source);
+        assert_eq!(call.inline_str("as").unwrap(), "application/json");
+        let answer = self.answer.lock().unwrap().clone();
+        let body = match answer {
+            Answer::Text(text) => Body::from(text.into_bytes()),
+            Answer::Denied(why) => return Err(Error::Denied(why.into())),
+            Answer::Silence(time) => {
+                std::thread::sleep(time);
+                Body::from(br#"{"schema":1,"ledgers":[]}"#.to_vec())
+            }
+            Answer::Endless(length, pause) => {
+                let sent = Arc::clone(&self.sent);
+                let end = std::time::Instant::now() + Duration::from_secs(20);
+                Body::once(futures_util::stream::unfold((), move |()| {
+                    let sent = Arc::clone(&sent);
+                    async move {
+                        if std::time::Instant::now() > end {
+                            return None;
+                        }
+                        tokio::time::sleep(pause).await;
+                        sent.fetch_add(length as u64, Ordering::SeqCst);
+                        Some((Ok(Bytes::from(vec![b' '; length])), ()))
+                    }
+                }))
+            }
+        };
+        Ok(Representation::from_body(
+            ReprType::new("application/json"),
+            body,
+        ))
+    }
+}
+
+fn copy(identity: &Identity) -> Identity {
+    Identity {
+        cert_pem: identity.cert_pem.clone(),
+        key_pem: identity.key_pem.clone(),
+    }
+}
+
+/// The folder of certificates where the adapter looks for it by default.
+pub fn write_bundle(home: &Path, client: &Identity, server_cert: &str) -> CertificateFiles {
+    let dir = home.join("t3-adapter").join("gonk");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("client.crt"), &client.cert_pem).unwrap();
+    std::fs::write(dir.join("server.crt"), server_cert).unwrap();
+    write_private(dir.join("client.key"), &client.key_pem);
+    CertificateFiles {
+        server: dir.join("server.crt"),
+        dir,
+    }
+}
+
+fn write_private(path: PathBuf, text: &str) {
+    std::fs::write(&path, text).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, PermissionsExt::from_mode(0o600)).unwrap();
+    }
+}

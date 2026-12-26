@@ -29,7 +29,7 @@ use tokio::sync::Semaphore;
 
 use crate::document;
 use crate::key::{day, KeyFile, Verdict};
-use crate::schema::AdapterSchema;
+use crate::schema::{answer, AdapterSchema};
 use crate::text::log;
 
 /// The one path that answers.
@@ -51,7 +51,7 @@ pub const MAX_CONNECTIONS: usize = 64;
 /// an answer.
 pub const MAX_TURNED_AWAY: usize = 32;
 
-/// How long a connection being turned away has to send its request.
+/// How long a connection being turned away has to send its request, headers and body together.
 const TURNING_AWAY: Duration = Duration::from_secs(1);
 
 const SEC_FETCH_SITE: HeaderName = HeaderName::from_static("sec-fetch-site");
@@ -137,7 +137,12 @@ impl Spell {
 /// Answers one request with the reason there is no place for it, and hangs up. The request is read
 /// first, because a client may not read an answer that comes before it has asked.
 async fn turn_away(stream: TcpStream) {
-    let service = service_fn(|_| async {
+    let until = tokio::time::Instant::now() + TURNING_AWAY;
+    let service = service_fn(|request: Request<Incoming>| async move {
+        // Its body too: closing on what was not read resets the connection, and the client may lose
+        // the answer.
+        let body = Limited::new(request.into_body(), MAX_BODY).collect();
+        let _ = tokio::time::timeout_at(until, body).await;
         Ok::<_, Infallible>(refuse(Refusal(
             StatusCode::SERVICE_UNAVAILABLE,
             format!(
@@ -168,7 +173,7 @@ impl Desk {
     async fn serve(self: Arc<Self>, stream: TcpStream) {
         let service = service_fn(|request| {
             let desk = Arc::clone(&self);
-            async move { Ok::<_, Infallible>(desk.answer(request).await) }
+            async move { Ok::<_, Infallible>(desk.reply(request).await) }
         });
         // An error here is a client that went away or did not speak HTTP.
         let _ = http1::Builder::new()
@@ -178,10 +183,10 @@ impl Desk {
             .await;
     }
 
-    async fn answer(&self, request: Request<Incoming>) -> Response<Full<Bytes>> {
+    async fn reply(&self, request: Request<Incoming>) -> Response<Full<Bytes>> {
         match self.admit(request).await {
             Ok(request) => {
-                let mut answer = self.schema.execute(request).await;
+                let mut answer = answer(&self.schema, request).await;
                 // The library keeps the root fields that worked and leaves the failed one out.
                 // Every field T3 asks for is needed, so half an answer would only fail to decode
                 // there, and hide the sentence that says why.
