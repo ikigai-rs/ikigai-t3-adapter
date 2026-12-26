@@ -16,8 +16,9 @@ use ikigai_quic::{Identity, QuicResolver};
 use serde::Deserialize;
 use tokio::sync::Semaphore;
 
-use crate::gonk::{GonkError, Inventory};
-use crate::schema::MAX_READS;
+use crate::gonk::{GonkError, Inventory, Items};
+use crate::items::{Ask, Item, Page, Sort, Status, MAX_NUMBER};
+use crate::reads::MAX_READS;
 use crate::text::brief;
 
 /// How long one read of gonk may take, connecting and the wait for a place included. T3 v0.1.17 sets no limit of its own
@@ -25,8 +26,9 @@ use crate::text::brief;
 /// after 300 seconds without an answer.
 pub const READ_LIMIT: Duration = Duration::from_secs(10);
 
-/// The largest answer read. A ledger takes about 200 bytes of it, and T3 shows 250.
-pub const MAX_ANSWER: usize = 1024 * 1024;
+/// The largest answer read. The longest list is of 500 items without their text, about 1 KiB each
+/// and more for one with many links. An item comes with all of its text and comments.
+pub const MAX_ANSWER: usize = 2 * 1024 * 1024;
 
 /// How `ikigai-quic` says that the server's certificate is not the pinned one. It has no kind of
 /// its own; if the words change, the sentence is the general one.
@@ -153,7 +155,7 @@ impl QuicGonk {
     /// wait for gonk to allow a call at all. So the read has a thread of its own, and the limit is
     /// how long that is waited for. The thread keeps its place until its connection is closed, so
     /// reads that never end cannot pile up.
-    fn source(&self, iri: &'static str) -> Result<Vec<u8>, GonkError> {
+    fn source(&self, iri: String, args: Vec<Arg>) -> Result<Answered, GonkError> {
         let until = Instant::now() + self.limit;
         let place = loop {
             match Arc::clone(&self.places).try_acquire_owned() {
@@ -170,7 +172,7 @@ impl QuicGonk {
                 // Told before the connection is dropped, because closing it takes about 80 ms.
                 Ok(connection) => {
                     let connection = connection.with_call_timeout(Some(left(until)));
-                    let _ = tell.send(gonk.ask(&connection, iri, until));
+                    let _ = tell.send(gonk.ask(&connection, &iri, args, until));
                 }
                 Err(why) => {
                     let _ = tell.send(Err(why));
@@ -179,9 +181,7 @@ impl QuicGonk {
         });
         told.recv_timeout(left(until)).unwrap_or_else(|e| match e {
             RecvTimeoutError::Timeout => Err(self.silent()),
-            RecvTimeoutError::Disconnected => {
-                Err(GonkError("Reading the ledgers from gonk failed.".into()))
-            }
+            RecvTimeoutError::Disconnected => Err(GonkError("Reading from gonk failed.".into())),
         })
     }
 
@@ -190,21 +190,29 @@ impl QuicGonk {
         &self,
         connection: &QuicResolver,
         iri: &str,
+        args: Vec<Arg>,
         until: Instant,
-    ) -> Result<Vec<u8>, GonkError> {
+    ) -> Result<Answered, GonkError> {
         let iri = Iri::parse(iri).map_err(|e| self.answered(&e))?;
-        let request = Request::new(Verb::Source, iri)
+        let mut request = Request::new(Verb::Source, iri)
             .with_arg("as", ArgRef::Inline(b"application/json".to_vec()));
+        for (name, value) in args {
+            request = request.with_arg(name, ArgRef::Inline(value.into_bytes()));
+        }
         // Asking with every authority is asking with what gonk granted the certificate: gonk
         // answers under the narrower of the two.
-        let mut answer = connection
-            .issue_streamed(request, &Capability::root(), &Default::default(), None)
-            .map_err(|e| self.failed(&e))?;
+        let answer =
+            connection.issue_streamed(request, &Capability::root(), &Default::default(), None);
+        let mut answer = match answer {
+            Ok(answer) => answer,
+            Err(Error::NotFound(_)) => return Ok(Answered::Nothing),
+            Err(e) => return Err(self.failed(&e)),
+        };
         let mut bytes = Vec::new();
         let mut part = vec![0; 64 * 1024];
         loop {
             match answer.read(&mut part) {
-                Ok(0) => return Ok(bytes),
+                Ok(0) => return Ok(Answered::Json(bytes)),
                 Ok(length) => bytes.extend_from_slice(&part[..length]),
                 Err(e) if e.kind() == ErrorKind::TimedOut => return Err(self.silent()),
                 Err(e) => return Err(self.answered(&e)),
@@ -289,6 +297,15 @@ impl QuicGonk {
     }
 }
 
+/// An argument of a read, by its name in gonk.
+type Arg = (&'static str, String);
+
+enum Answered {
+    Json(Vec<u8>),
+    /// gonk has nothing by that name.
+    Nothing,
+}
+
 fn left(until: Instant) -> Duration {
     until.saturating_duration_since(Instant::now())
 }
@@ -302,7 +319,6 @@ fn reason(e: &dyn Display) -> String {
 /// type; it is not used for the reason `codes::is_ledger_name` gives.
 #[derive(Deserialize)]
 struct LedgersDocument {
-    schema: u32,
     ledgers: Vec<Ledger>,
 }
 
@@ -311,20 +327,153 @@ struct Ledger {
     name: String,
 }
 
+#[derive(Deserialize)]
+struct ItemsDocument {
+    ledger: String,
+    total: usize,
+    offset: usize,
+    items: Vec<Item>,
+    unreadable: Vec<Unreadable>,
+}
+
+#[derive(Deserialize)]
+struct Unreadable {
+    iri: String,
+}
+
+#[derive(Deserialize)]
+struct ItemDocument {
+    ledger: String,
+    item: Item,
+}
+
+/// Every document of gonk's says its version, and that is read before the rest.
+#[derive(Deserialize)]
+struct Version {
+    schema: u32,
+}
+
+/// Reads gonk's JSON. `what` names it in the sentence when it is not what this program knows.
+fn document<T: for<'a> Deserialize<'a>>(what: &str, json: &[u8]) -> Result<T, GonkError> {
+    let broken = |e: serde_json::Error| unreadable(what, &reason(&e));
+    let Version { schema } = serde_json::from_slice(json).map_err(broken)?;
+    if schema != SCHEMA {
+        return Err(unreadable(what, &format!("it is in format {schema}")));
+    }
+    serde_json::from_slice(json).map_err(broken)
+}
+
+fn unreadable(what: &str, why: &str) -> GonkError {
+    GonkError(format!(
+        "{what} cannot be read: {why}. This version of ikigai-t3-adapter may be too old for that \
+         gonk."
+    ))
+}
+
 impl Inventory for QuicGonk {
     fn names(&self) -> Result<Vec<String>, GonkError> {
-        let answer = self.source("urn:iki:ledger:ledgers")?;
-        let unreadable = |why: String| {
-            GonkError(format!(
-                "gonk's list of ledgers cannot be read: {why}. This version of ikigai-t3-adapter \
-                 may be too old for that gonk."
-            ))
+        let what = "gonk's list of ledgers";
+        let Answered::Json(json) = self.source("urn:iki:ledger:ledgers".to_string(), Vec::new())?
+        else {
+            return Err(unreadable(what, "gonk has none"));
         };
-        let list: LedgersDocument =
-            serde_json::from_slice(&answer).map_err(|e| unreadable(reason(&e)))?;
-        if list.schema != SCHEMA {
-            return Err(unreadable(format!("it is in format {}", list.schema)));
-        }
+        let list: LedgersDocument = document(what, &json)?;
         Ok(list.ledgers.into_iter().map(|ledger| ledger.name).collect())
     }
+}
+
+impl Items for QuicGonk {
+    fn page(&self, ask: &Ask) -> Result<Page, GonkError> {
+        let what = format!("gonk's list of the items in `{}`", ask.ledger);
+        let iri = format!("urn:iki:ledger:{}:items", ask.ledger);
+        let Answered::Json(json) = self.source(iri, arguments(ask))? else {
+            return Err(unreadable(&what, "gonk has none"));
+        };
+        let list: ItemsDocument = document(&what, &json)?;
+        let (rows, reaches) = (list.items.len(), list.total.saturating_sub(ask.offset));
+        if list.ledger != ask.ledger || list.offset != ask.offset || rows > ask.limit {
+            return Err(unreadable(&what, "it is not the page that was asked for"));
+        }
+        // gonk counts the items it cannot read in the total, and says which they are.
+        if rows < reaches.min(ask.limit) && list.unreadable.is_empty() {
+            return Err(unreadable(&what, "it has fewer items than it says"));
+        }
+        for item in &list.items {
+            belongs(item, &ask.ledger).map_err(|why| unreadable(&what, why))?;
+        }
+        Ok(Page {
+            items: list.items.into_iter().map(Arc::new).collect(),
+            total: list.total,
+            unreadable: list.unreadable.into_iter().map(|bad| bad.iri).collect(),
+        })
+    }
+
+    fn item(&self, ledger: &str, id: &str) -> Result<Option<Item>, GonkError> {
+        let what = format!("gonk's item in `{ledger}`");
+        let iri = format!("urn:iki:ledger:{ledger}:item:{id}");
+        let Answered::Json(json) = self.source(iri, Vec::new())? else {
+            return Ok(None);
+        };
+        let answer: ItemDocument = document(&what, &json)?;
+        if answer.ledger != ledger {
+            return Err(unreadable(&what, "it is of another ledger"));
+        }
+        belongs(&answer.item, ledger).map_err(|why| unreadable(&what, why))?;
+        Ok(Some(answer.item))
+    }
+}
+
+/// `items` in gonk's own terms (ikigai-ledger 0.28.1, `endpoints.rs`, `filter_inputs`). The text of
+/// an item and who wrote each part are never asked for.
+fn arguments(ask: &Ask) -> Vec<Arg> {
+    let mut arguments = vec![
+        (
+            "status",
+            match ask.status {
+                Some(Status::Open) => "open",
+                Some(Status::Closed) => "closed",
+                None => "all",
+            }
+            .to_string(),
+        ),
+        (
+            "sort",
+            match ask.sort {
+                Sort::Created => "-created",
+                Sort::Modified => "-modified",
+            }
+            .to_string(),
+        ),
+        ("limit", ask.limit.to_string()),
+        ("offset", ask.offset.to_string()),
+        ("omit", "body,attribution".to_string()),
+        ("comments", "none".to_string()),
+    ];
+    if let Some(holder) = &ask.holder {
+        arguments.push(("holder", holder.clone()));
+    }
+    if !ask.labels.is_empty() {
+        arguments.push(("labels", ask.labels.join(",")));
+    }
+    if let Some(text) = &ask.text {
+        arguments.push(("text", text.clone()));
+        arguments.push(("match", "title,body".to_string()));
+    }
+    arguments
+}
+
+/// Whether an item is one of this ledger's, with a number an issue key can have.
+fn belongs(item: &Item, ledger: &str) -> Result<(), &'static str> {
+    let id = item
+        .iri
+        .strip_prefix("urn:iki:ledger:")
+        .and_then(|rest| rest.strip_prefix(ledger))
+        .and_then(|rest| rest.strip_prefix(":item:"));
+    if id.is_none_or(str::is_empty) {
+        return Err("it has an item of another ledger");
+    }
+    if !(1..=MAX_NUMBER).contains(&item.number) {
+        return Err("it has an item with an impossible number");
+    }
+    Ok(())
 }

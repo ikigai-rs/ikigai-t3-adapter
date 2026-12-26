@@ -29,6 +29,7 @@ use tokio::sync::Semaphore;
 
 use crate::document;
 use crate::key::{day, KeyFile, Verdict};
+use crate::operations;
 use crate::schema::{answer, AdapterSchema};
 use crate::text::log;
 
@@ -222,6 +223,7 @@ impl Desk {
                 )
             })?;
         let document = document::parse(&request.query, &request.variables)
+            .and_then(|document| operations::check(&document).map(|()| document))
             .map_err(|why| Refusal(StatusCode::OK, why))?;
         request.set_parsed_query(document);
         Ok(request)

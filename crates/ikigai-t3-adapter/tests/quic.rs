@@ -7,9 +7,11 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use common::gonk_door::{write_bundle, Answer, GonkDoor};
-use ikigai_t3_adapter::gonk::{GonkError, Inventory};
+use ikigai_t3_adapter::gonk::{GonkError, Inventory, Items};
+use ikigai_t3_adapter::items::{Ask, Sort, Status};
 use ikigai_t3_adapter::quic::{QuicGonk, MAX_ANSWER, READ_LIMIT};
-use ikigai_t3_adapter::schema::MAX_READS;
+use ikigai_t3_adapter::reads::MAX_READS;
+use serde_json::{json, Value};
 
 struct Scene {
     door: GonkDoor,
@@ -17,7 +19,7 @@ struct Scene {
     gonk: QuicGonk,
 }
 
-const TOO_LARGE: &str = "gonk's answer is larger than 1024 KiB, the most this adapter reads.";
+const TOO_LARGE: &str = "gonk's answer is larger than 2048 KiB, the most this adapter reads.";
 
 fn scene(answer: Answer) -> Scene {
     scene_within(answer, READ_LIMIT)
@@ -288,4 +290,227 @@ fn certificates_that_cannot_be_used_are_said_in_words() {
             files.dir.display()
         )
     );
+}
+
+/// An item as gonk writes one, with fields this program does not read.
+fn item(number: u64) -> Value {
+    json!({
+        "number": number, "display": format!("#{number}"),
+        "iri": format!("urn:iki:ledger:my-app:item:01test{number}"),
+        "kind": null, "title": "An item", "body": "", "status": "open", "closed_reason": null,
+        "priority": 1, "deferred": false, "labels": ["bug"], "author": null,
+        "claim": { "holder": "robin", "purpose": null }, "created": "2026-01-01T00:00:00.000Z",
+        "modified": "2026-01-02T00:00:00.000Z", "links": [], "comments": [],
+        "omitted": ["body", "comments"], "a later field": {},
+    })
+}
+
+fn list(items: &[u64], total: usize, offset: usize) -> Value {
+    let items: Vec<_> = items.iter().map(|number| item(*number)).collect();
+    json!({
+        "schema": 1, "ledger": "my-app", "count": items.len(), "total": total, "offset": offset,
+        "items": items, "unreadable": [],
+    })
+}
+
+fn ask() -> Ask {
+    Ask {
+        ledger: "my-app".to_string(),
+        status: None,
+        holder: None,
+        labels: Vec::new(),
+        text: None,
+        sort: Sort::Modified,
+        limit: 3,
+        offset: 0,
+    }
+}
+
+#[test]
+fn a_list_is_asked_for_in_gonks_words_and_without_its_text() {
+    let scene = scene(Answer::Text(list(&[3, 2, 1], 9, 0).to_string()));
+    let last = || scene.door.last.lock().unwrap().clone();
+    let page = scene.gonk.page(&ask()).unwrap();
+    assert_eq!((page.items.len(), page.total), (3, 9));
+    assert_eq!(page.items[0].claim.as_ref().unwrap().holder, "robin");
+    assert!(page.items[0].omits("body") && page.items[0].omits("comments"));
+    assert_eq!(
+        last(),
+        [
+            "urn:iki:ledger:my-app:items",
+            "as=application/json",
+            "comments=none",
+            "limit=3",
+            "offset=0",
+            "omit=body,attribution",
+            "sort=-modified",
+            "status=all",
+        ]
+    );
+
+    scene.door.says(Answer::Text(list(&[], 0, 50).to_string()));
+    let whole = Ask {
+        status: Some(Status::Open),
+        holder: Some("robin & sam".to_string()),
+        labels: vec!["bug".to_string(), "ui".to_string()],
+        text: Some("a, b = c".to_string()),
+        sort: Sort::Created,
+        offset: 50,
+        ..ask()
+    };
+    scene.gonk.page(&whole).unwrap();
+    assert_eq!(
+        last(),
+        [
+            "urn:iki:ledger:my-app:items",
+            "as=application/json",
+            "comments=none",
+            "holder=robin & sam",
+            "labels=bug,ui",
+            "limit=3",
+            "match=title,body",
+            "offset=50",
+            "omit=body,attribution",
+            "sort=-created",
+            "status=open",
+            "text=a, b = c",
+        ]
+    );
+    let closed = Ask {
+        status: Some(Status::Closed),
+        ..whole
+    };
+    scene.gonk.page(&closed).unwrap();
+    assert!(last().contains(&"status=closed".to_string()));
+}
+
+#[test]
+fn a_page_that_is_not_what_was_asked_for_is_refused() {
+    let scene = scene(Answer::NotFound);
+    let refused = |document: &Value| {
+        scene.door.says(Answer::Text(document.to_string()));
+        scene.gonk.page(&ask()).unwrap_err().0
+    };
+    let because = |why: &str| {
+        format!(
+            "gonk's list of the items in `my-app` cannot be read: {why}. This version of \
+             ikigai-t3-adapter may be too old for that gonk."
+        )
+    };
+    assert_eq!(
+        scene.gonk.page(&ask()).unwrap_err().0,
+        because("gonk has none")
+    );
+    let with = |change: fn(&mut Value)| {
+        let mut document = list(&[3, 2, 1], 9, 0);
+        change(&mut document);
+        document
+    };
+    let not_the_page = because("it is not the page that was asked for");
+    let short = because("it has fewer items than it says");
+    let other = because("it has an item of another ledger");
+    let number = because("it has an item with an impossible number");
+    for (document, sentence) in [
+        (
+            with(|d| d["schema"] = json!(2)),
+            because("it is in format 2"),
+        ),
+        (with(|d| d["ledger"] = json!("other")), not_the_page.clone()),
+        (with(|d| d["offset"] = json!(3)), not_the_page.clone()),
+        (list(&[4, 3, 2, 1], 9, 0), not_the_page),
+        (list(&[2, 1], 9, 0), short.clone()),
+        (list(&[], 1, 0), short),
+        (
+            with(|d| d["items"][1]["iri"] = json!("urn:iki:ledger:my-app2:item:01")),
+            other.clone(),
+        ),
+        (
+            with(|d| d["items"][1]["iri"] = json!("urn:iki:ledger:my-app:item:")),
+            other,
+        ),
+        (with(|d| d["items"][1]["number"] = json!(0)), number.clone()),
+        (
+            with(|d| d["items"][1]["number"] = json!((1u64 << 53) + 1)),
+            number,
+        ),
+    ] {
+        assert_eq!(refused(&document), sentence);
+    }
+    for (field, says) in [
+        ("total", "missing field `total`"),
+        ("unreadable", "missing field `unreadable`"),
+    ] {
+        let mut document = list(&[3, 2, 1], 9, 0);
+        document.as_object_mut().unwrap().remove(field);
+        assert!(refused(&document).contains(says));
+    }
+    // A state this version does not know is not shown as one it does.
+    let half = with(|d| d["items"][1]["status"] = json!("half-open"));
+    assert!(refused(&half).contains("unknown variant `half-open`"));
+
+    // The last page is as short as it says, and items gonk cannot read are why one is shorter.
+    scene.door.says(Answer::Text(list(&[1], 1, 0).to_string()));
+    assert_eq!(scene.gonk.page(&ask()).unwrap().items.len(), 1);
+    let mut damaged = list(&[2, 1], 3, 0);
+    let iri = "urn:iki:ledger:my-app:item:01test3";
+    damaged["unreadable"] = json!([{ "iri": iri, "defects": ["missing ledger:number"] }]);
+    scene.door.says(Answer::Text(damaged.to_string()));
+    let page = scene.gonk.page(&ask()).unwrap();
+    assert_eq!(
+        (page.items.len(), page.unreadable),
+        (2, vec![iri.to_string()])
+    );
+}
+
+#[test]
+fn an_item_is_there_or_not_or_could_not_be_read() {
+    let whole = json!({ "schema": 1, "ledger": "my-app", "item": item(12) });
+    let name = "urn:iki:ledger:my-app:item:12";
+    let scene = scene(Answer::Each(vec![(name, whole.to_string())]));
+    let found = scene.gonk.item("my-app", "12").unwrap().unwrap();
+    assert_eq!(found.number, 12);
+    assert_eq!(
+        scene.door.last.lock().unwrap().clone(),
+        [name, "as=application/json"]
+    );
+    assert_eq!(scene.gonk.item("my-app", "13"), Ok(None));
+
+    let refused = || scene.gonk.item("my-app", "12").unwrap_err().0;
+    let because = |why: &str| {
+        format!(
+            "gonk's item in `my-app` cannot be read: {why}. This version of ikigai-t3-adapter may \
+             be too old for that gonk."
+        )
+    };
+    let mut other = whole.clone();
+    other["ledger"] = json!("other");
+    scene.door.says(Answer::Text(other.to_string()));
+    assert_eq!(refused(), because("it is of another ledger"));
+    other = whole.clone();
+    other["item"]["iri"] = json!("urn:iki:ledger:other:item:01");
+    scene.door.says(Answer::Text(other.to_string()));
+    assert_eq!(refused(), because("it has an item of another ledger"));
+
+    // Refused and gone are not "no such item".
+    scene.door.says(Answer::Denied("no".to_string()));
+    assert!(refused().contains(" refused this adapter: "));
+    scene.door.says(Answer::Text(" ".repeat(MAX_ANSWER + 1)));
+    assert_eq!(refused(), TOO_LARGE);
+    let address = scene.door.address;
+    let mut scene = scene;
+    scene.door.stop();
+    let down = scene.gonk.item("my-app", "12").unwrap_err().0;
+    assert!(down.contains(&address.to_string()), "{down}");
+}
+
+#[test]
+fn items_are_held_to_the_same_limit_as_ledgers() {
+    let limit = Duration::from_millis(500);
+    let scene = scene_within(Answer::Silence(Duration::from_secs(3)), limit);
+    let asked = Instant::now();
+    let silent = scene.gonk.page(&ask()).unwrap_err().0;
+    assert!(silent.starts_with("gonk did not answer at "), "{silent}");
+    let silent = scene.gonk.item("my-app", "12").unwrap_err().0;
+    assert!(silent.starts_with("gonk did not answer at "), "{silent}");
+    assert!(asked.elapsed() < Duration::from_secs(2));
 }

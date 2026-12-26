@@ -14,11 +14,10 @@ use common::operations::Operations;
 use common::{Adapter, FakeGonk};
 use ikigai_t3_adapter::document;
 use ikigai_t3_adapter::gonk::{GonkError, Team};
-use ikigai_t3_adapter::schema::MAX_READS;
+use ikigai_t3_adapter::operations::{MUTATIONS, QUERIES};
+use ikigai_t3_adapter::reads::MAX_READS;
 use serde_json::{json, Value};
 
-const NOT_BUILT: &str =
-    "This version of ikigai-t3-adapter lists ledgers only. It cannot show their items yet.";
 const READ_ONLY: &str =
     "gonk ledgers are read-only through T3. Make this change on gonk's own page.";
 
@@ -57,7 +56,7 @@ fn variables(operation: &str) -> Value {
         } }),
         "T3IssueUpdate" => json!({ "id": "MYAPP-12", "input": {
             "title": "t", "description": "d", "labelIds": [], "assigneeId": null,
-            "stateId": "gonk-closed",
+            "stateId": "gonk-done",
         } }),
         "T3CommentCreate" => json!({ "input": { "issueId": "x", "body": "b" } }),
         "T3ReactionCreate" => {
@@ -68,30 +67,93 @@ fn variables(operation: &str) -> Value {
 }
 
 #[test]
-fn every_pinned_operation_validates_and_answers_what_this_version_answers() {
+fn every_pinned_operation_validates_and_no_mutation_reaches_gonk() {
     let adapter = Adapter::start(FakeGonk::with(&[("my-app", "MYAPP")]));
-    let operations = Operations::pinned();
+    let pinned = Operations::pinned();
     let mut mutations = 0;
-    for name in operations.names() {
+    for name in pinned.names() {
         let reply = adapter.call().graphql(name, variables(name)).send();
         assert_eq!(reply.status, 200, "{name}");
-        if name == "T3Viewer" {
-            assert!(reply.body.get("errors").is_none(), "{}", reply.body);
-        } else if operations.is_mutation(name) {
+        if pinned.is_mutation(name) {
             mutations += 1;
             assert_eq!(reply.refusal(), READ_ONLY, "{name}");
-        } else {
-            let errors = reply.body["errors"].as_array().unwrap();
-            assert!(!errors.is_empty(), "{name}");
-            for error in errors {
-                assert_eq!(error["message"], NOT_BUILT, "{name}");
-            }
-            assert!(reply.body["data"].is_null(), "{name}");
+        } else if reply.body.get("errors").is_some() {
+            // The library's own refusals name a type or a variable, and none of these do.
+            let known = [
+                "was not found in the ledgers T3 is shown.",
+                "gonk's list of items has no author filter.",
+            ];
+            let refusal = reply.refusal();
+            assert!(
+                known.iter().any(|k| refusal.ends_with(k)),
+                "{name}: {refusal}"
+            );
         }
+        assert_eq!(QUERIES.contains(&name), !pinned.is_mutation(name));
+        assert_eq!(MUTATIONS.contains(&name), pinned.is_mutation(name));
     }
     assert_eq!(mutations, 5);
-    // T3Viewer read the ledgers once. Nothing else reached gonk.
-    assert_eq!(adapter.gonk.asked.load(Ordering::SeqCst), 1);
+    assert_eq!(pinned.names().len(), QUERIES.len() + MUTATIONS.len());
+
+    let asked = adapter.gonk.asked.load(Ordering::SeqCst);
+    for name in MUTATIONS {
+        adapter.call().graphql(name, variables(name)).send();
+    }
+    assert_eq!(adapter.gonk.asked.load(Ordering::SeqCst), asked);
+}
+
+#[test]
+fn an_operation_t3_does_not_send_is_refused() {
+    let adapter = Adapter::start(FakeGonk::with(&[("my-app", "MYAPP")]));
+    let not_sent = |what: &str| {
+        format!("T3 Code v0.1.17 does not send the {what}, so this adapter does not answer it.")
+    };
+    let no_name = "T3 Code v0.1.17 names every operation it sends, and this one has no name, so \
+                   this adapter does not answer it.";
+    let pinned = Operations::pinned();
+    let viewer = pinned.document("T3Viewer");
+    for (query, says) in [
+        // Valid, every one of them, and not T3's.
+        (
+            "query Mine{viewer{id}}".to_string(),
+            not_sent("query `Mine`"),
+        ),
+        (
+            "query t3viewer{viewer{id}}".to_string(),
+            not_sent("query `t3viewer`"),
+        ),
+        ("{viewer{id}}".to_string(), no_name.to_string()),
+        (
+            "mutation T3Viewer{reactionDelete(id:\"x\"){success}}".to_string(),
+            not_sent("mutation `T3Viewer`"),
+        ),
+        (
+            "subscription T3Viewer{a}".to_string(),
+            not_sent("subscription `T3Viewer`"),
+        ),
+        // T3 sends one at a time, and the other one is not a way in.
+        (
+            format!("{viewer} query Other{{viewer{{id}}}}"),
+            not_sent("query `Other`"),
+        ),
+        // The words are in the text, and not where they count.
+        (
+            "query Mine{T3Viewer:viewer{id}} # query T3Viewer".to_string(),
+            not_sent("query `Mine`"),
+        ),
+    ] {
+        let reply = adapter.call().query(&query).send();
+        assert_eq!(
+            (reply.status, reply.refusal()),
+            (200, says.as_str()),
+            "{query}"
+        );
+    }
+    assert_eq!(adapter.gonk.asked.load(Ordering::SeqCst), 0);
+
+    // One of T3's names over other fields is answered, inside the same bounds.
+    let reply = adapter.call().query("query T3Viewer{viewer{id}}").send();
+    assert_eq!(reply.body["data"]["viewer"]["id"], "author:robin");
 }
 
 /// The bounds on a document leave T3's own queries room. `document.rs` states these numbers.
@@ -204,7 +266,7 @@ fn a_gonk_that_cannot_answer_is_reported_in_its_own_words() {
 fn a_page_size_linear_would_refuse_is_refused() {
     let adapter = Adapter::start(FakeGonk::with(&[("my-app", "MYAPP")]));
     for first in [-1, 0, 251] {
-        let query = format!("{{teams(first:{first}){{nodes{{key}}}}}}");
+        let query = format!("query T3Viewer{{teams(first:{first}){{nodes{{key}}}}}}");
         let reply = adapter.call().query(&query).send();
         assert_eq!(reply.status, 200);
         assert_eq!(reply.refusal(), "`first` must be from 1 to 250.");
@@ -217,7 +279,10 @@ fn a_request_that_names_teams_many_times_reads_gonk_once() {
     let aliases: String = (0..40)
         .map(|n| format!("a{n}:teams(first:5){{nodes{{key}}}} "))
         .collect();
-    let reply = adapter.call().query(&format!("{{{aliases}}}")).send();
+    let reply = adapter
+        .call()
+        .query(&format!("query T3Viewer{{{aliases}}}"))
+        .send();
     assert!(reply.body.get("errors").is_none(), "{}", reply.body);
     assert_eq!(reply.body["data"]["a0"]["nodes"][0]["key"], "MYAPP");
     assert_eq!(reply.body["data"]["a39"]["nodes"][0]["key"], "MYAPP");
@@ -242,7 +307,7 @@ fn a_slow_gonk_keeps_few_threads_and_no_other_answer_waiting() {
         std::thread::yield_now();
     }
     let asked = Instant::now();
-    let reply = adapter.call().query("{viewer{id}}").send();
+    let reply = adapter.call().query("query T3Viewer{viewer{id}}").send();
     assert_eq!(reply.body["data"]["viewer"]["id"], "author:robin");
     assert!(asked.elapsed() < Duration::from_millis(300));
     for call in calls {
@@ -269,7 +334,7 @@ fn t3_is_told_in_time_when_a_read_does_not_end() {
     for call in calls {
         let reply = call.join().unwrap();
         assert_eq!(reply.status, 200);
-        let sentence = "gonk did not list its ledgers within 1 seconds. Try again in a moment.";
+        let sentence = "gonk did not answer within 1 seconds. Try again in a moment.";
         assert_eq!(reply.refusal(), sentence);
     }
     assert!(asked.elapsed() < Duration::from_secs(3));

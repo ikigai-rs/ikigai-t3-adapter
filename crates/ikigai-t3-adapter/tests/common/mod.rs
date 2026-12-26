@@ -10,14 +10,17 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use ikigai_t3_adapter::door::Door;
-use ikigai_t3_adapter::gonk::{Gonk, GonkError, Team};
+use ikigai_t3_adapter::gonk::{Gonk, GonkError, Items, Team};
+use ikigai_t3_adapter::items::{Ask, Claim, Comment, Item, Page, Sort, Status};
 use ikigai_t3_adapter::key::KeyFile;
 use ikigai_t3_adapter::quic::READ_LIMIT;
-use ikigai_t3_adapter::{schema, SUPPORTED_T3};
+use ikigai_t3_adapter::reads::PATIENCE;
+use ikigai_t3_adapter::schema::{self, Site};
+use ikigai_t3_adapter::SUPPORTED_T3;
 use jiff::Timestamp;
 
 /// A file copied from the supported T3 release.
@@ -28,9 +31,18 @@ pub fn pinned(file: &str) -> PathBuf {
         .join(file)
 }
 
-/// A gonk that answers from memory and counts how often it was asked.
+/// A gonk that answers from memory, as `tests/real_gonk.rs` shows the real one does, and counts how
+/// often it was asked.
 pub struct FakeGonk {
     pub teams: Result<Vec<Team>, GonkError>,
+    /// The items of every ledger. A test may change them while the adapter runs.
+    pub items: Mutex<Vec<Item>>,
+    /// Items gonk says it cannot read.
+    pub unreadable: Vec<String>,
+    /// What every read but the one of the ledgers fails with.
+    pub fails: Option<GonkError>,
+    /// The reads of items, in order.
+    pub reads: Mutex<Vec<Asked>>,
     pub asked: AtomicUsize,
     /// How long each read blocks.
     pub takes: Duration,
@@ -41,7 +53,78 @@ pub struct FakeGonk {
     pub most: AtomicUsize,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum Asked {
+    Page(Ask),
+    Item(String, String),
+}
+
+/// An open item in `my-app`, filed as many seconds into 2026 as its number, and never changed.
+pub fn item(number: u64, title: &str) -> Item {
+    let time = Timestamp::from_second(1_767_225_600 + number as i64).unwrap();
+    Item {
+        number,
+        iri: format!("urn:iki:ledger:my-app:item:01test{number}"),
+        title: title.to_string(),
+        body: format!("The body of {title}."),
+        status: Status::Open,
+        closed_reason: None,
+        labels: Vec::new(),
+        author: Some("chris".to_string()),
+        claim: None,
+        created: time.to_string(),
+        modified: time.to_string(),
+        comments: Vec::new(),
+        omitted: Vec::new(),
+    }
+}
+
+/// That many comments, a second apart.
+pub fn comments(count: usize) -> Vec<Comment> {
+    let comment = |n: usize| Comment {
+        id: format!("urn:iki:ledger:my-app:comment:01test{n}"),
+        author: Some("sam".to_string()),
+        time: Timestamp::from_second(1_767_300_000 + n as i64)
+            .unwrap()
+            .to_string(),
+        text: format!("comment {n}"),
+    };
+    (1..=count).map(comment).collect()
+}
+
+pub fn claimed_by(name: &str) -> Option<Claim> {
+    Some(Claim {
+        holder: name.to_string(),
+    })
+}
+
 impl FakeGonk {
+    /// One ledger, `my-app` with the code `MYAPP`, that holds these items.
+    pub fn holding(items: Vec<Item>) -> FakeGonk {
+        let mut gonk = FakeGonk::with(&[("my-app", "MYAPP")]);
+        gonk.items = Mutex::new(items);
+        gonk
+    }
+
+    /// The pages it was asked for since this was last called.
+    pub fn pages(&self) -> Vec<Ask> {
+        let reads = std::mem::take(&mut *self.reads.lock().unwrap());
+        let page = |read| match read {
+            Asked::Page(ask) => Some(ask),
+            Asked::Item(..) => None,
+        };
+        reads.into_iter().filter_map(page).collect()
+    }
+
+    fn read<T>(&self, answer: impl FnOnce() -> T) -> T {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        let reading = self.reading.fetch_add(1, Ordering::SeqCst) + 1;
+        self.most.fetch_max(reading, Ordering::SeqCst);
+        std::thread::sleep(self.takes);
+        self.reading.fetch_sub(1, Ordering::SeqCst);
+        answer()
+    }
+
     pub fn with(teams: &[(&str, &str)]) -> FakeGonk {
         FakeGonk {
             teams: Ok(teams
@@ -51,9 +134,13 @@ impl FakeGonk {
                     code: code.to_string(),
                 })
                 .collect()),
+            items: Mutex::default(),
+            unreadable: Vec::new(),
+            fails: None,
+            reads: Mutex::default(),
             asked: AtomicUsize::new(0),
             takes: Duration::ZERO,
-            patience: schema::PATIENCE,
+            patience: PATIENCE,
             reading: AtomicUsize::new(0),
             most: AtomicUsize::new(0),
         }
@@ -62,12 +149,65 @@ impl FakeGonk {
 
 impl Gonk for FakeGonk {
     fn teams(&self) -> Result<Vec<Team>, GonkError> {
-        self.asked.fetch_add(1, Ordering::SeqCst);
-        let reading = self.reading.fetch_add(1, Ordering::SeqCst) + 1;
-        self.most.fetch_max(reading, Ordering::SeqCst);
-        std::thread::sleep(self.takes);
-        self.reading.fetch_sub(1, Ordering::SeqCst);
-        self.teams.clone()
+        self.read(|| self.teams.clone())
+    }
+}
+
+impl Items for FakeGonk {
+    fn page(&self, ask: &Ask) -> Result<Page, GonkError> {
+        self.reads.lock().unwrap().push(Asked::Page(ask.clone()));
+        self.read(|| self.fails.clone().map_or(Ok(()), Err))?;
+        let holds = |item: &Item| {
+            let text = ask.text.as_ref().map(|text| text.to_lowercase());
+            let has = |part: &str| {
+                text.as_ref()
+                    .is_none_or(|text| part.to_lowercase().contains(text))
+            };
+            let holder = item.claim.as_ref().map(|claim| &claim.holder);
+            item.iri.contains(&format!(":{}:", ask.ledger))
+                && ask.status.is_none_or(|status| status == item.status)
+                && ask.holder.as_ref().is_none_or(|name| Some(name) == holder)
+                && ask.labels.iter().all(|label| item.labels.contains(label))
+                && (has(&item.title) || has(&item.body))
+        };
+        let items = self.items.lock().unwrap();
+        let mut found: Vec<Item> = items.iter().filter(|item| holds(item)).cloned().collect();
+        found.sort_by_key(|item| {
+            let time = match ask.sort {
+                Sort::Created => item.created.clone(),
+                Sort::Modified => item.modified.clone(),
+            };
+            std::cmp::Reverse((time, item.number))
+        });
+        let total = found.len() + self.unreadable.len();
+        let page = found.into_iter().skip(ask.offset).take(ask.limit);
+        let row = |item: Item| {
+            Arc::new(Item {
+                body: String::new(),
+                comments: Vec::new(),
+                omitted: ["attribution", "body", "comments"]
+                    .map(String::from)
+                    .to_vec(),
+                ..item
+            })
+        };
+        Ok(Page {
+            items: page.map(row).collect(),
+            total,
+            unreadable: self.unreadable.clone(),
+        })
+    }
+
+    fn item(&self, ledger: &str, id: &str) -> Result<Option<Item>, GonkError> {
+        let read = Asked::Item(ledger.to_string(), id.to_string());
+        self.reads.lock().unwrap().push(read);
+        self.read(|| self.fails.clone().map_or(Ok(()), Err))?;
+        let iri = format!("urn:iki:ledger:{ledger}:item:{id}");
+        let ours = format!("urn:iki:ledger:{ledger}:");
+        let items = self.items.lock().unwrap();
+        let mut items = items.iter().filter(|item| item.iri.starts_with(&ours));
+        let found = items.find(|item| item.iri == iri || item.number.to_string() == id);
+        Ok(found.cloned())
     }
 }
 
@@ -90,7 +230,11 @@ impl Adapter {
         let keys = KeyFile::in_home(home.path());
         let key = keys.replace(made).unwrap().key;
         let gonk = Arc::new(gonk);
-        let schema = schema::schema_with_patience(gonk.clone(), "robin".to_string(), gonk.patience);
+        let site = Site {
+            viewer: "robin".to_string(),
+            page: "http://gonk.test".to_string(),
+        };
+        let schema = schema::schema_with_patience(gonk.clone(), site, gonk.patience);
         let (tell, told) = mpsc::channel();
         let served_keys = keys.clone();
         // The thread ends with the test process.

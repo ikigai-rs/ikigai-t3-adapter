@@ -138,7 +138,11 @@ fn serve(home: Option<PathBuf>) -> Result<(), String> {
             day(expires)
         )
     });
-    let schema = schema::schema(Arc::new(ledgers), settings.viewer);
+    let site = schema::Site {
+        viewer: settings.viewer,
+        page: settings.gonk_page,
+    };
+    let schema = schema::schema(Arc::new(ledgers), site);
     runtime.block_on(door.serve(schema, keys));
     Ok(())
 }

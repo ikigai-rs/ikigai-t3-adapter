@@ -1,117 +1,176 @@
 //! The part of Linear's schema that T3's 12 operations use, and no more.
 //!
 //! Type, field and argument names, and which fields may be null, are Linear's, because T3 decodes
-//! every answer against them. Only `T3Viewer` is answered so far. The other queries say they are
-//! not built, and the mutations say the ledger is read-only.
+//! every answer against them. A ledger is a team and an item is an issue. What gonk does not have
+//! is empty, and what gonk cannot be asked for is refused with a sentence.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_graphql::{
-    scalar, ComplexObject, Context, EmptySubscription, Enum, Error, InputObject, Object, Request,
-    Response, Result, Schema, SimpleObject, ID,
+    scalar, Context, EmptySubscription, Enum, Error, InputObject, Object, Request, Response,
+    Result, Schema, SimpleObject, Value, ID,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::{OnceCell, Semaphore};
 
+use crate::cursor;
+use crate::filter::{self, Wanted};
 use crate::gonk::{Gonk, GonkError, Team as GonkTeam};
-use crate::text::log;
-
-/// Answers a query whose reads are the next steps of this program.
-pub const NOT_BUILT: &str =
-    "This version of ikigai-t3-adapter lists ledgers only. It cannot show their items yet.";
+use crate::items::{Item, Sort, Status, MAX_NUMBER};
+use crate::reads::{Asked, Charge, Reads, FIELD, PATIENCE};
+use crate::text::{brief, log};
 
 /// Answers every mutation.
 pub const READ_ONLY: &str =
     "gonk ledgers are read-only through T3. Make this change on gonk's own page.";
 
-/// The most ledgers one answer lists, which is also the most T3 asks for.
-const MAX_TEAMS: usize = 250;
+/// Answers a page that cannot be found again.
+const NO_CURSOR: &str = "This list cannot be continued: the cursor is not one this adapter gave \
+                         for it. Load the list again.";
 
-/// The most reads of gonk at once. Each holds a thread until it ends, even when nobody waits for it
-/// any more. `quic` counts its connections by the same number. gonk itself answers 16 at once on a connection.
-pub const MAX_READS: usize = 4;
+/// The most entries one page lists, which is also the most T3 asks for.
+const MAX_PAGE: usize = 250;
 
-/// How long T3 waits for gonk, a place among the [`MAX_READS`] included. It is longer than
-/// `quic::READ_LIMIT`, so that a read that ran out of time gives its own reason, and much shorter
-/// than the 300 seconds T3 waits.
-pub const PATIENCE: Duration = Duration::from_secs(15);
+/// Every label's color. A gonk label has none, and T3 needs one.
+const COLOR: &str = "#6b7280";
 
 pub type AdapterSchema = Schema<Query, Mutation, EmptySubscription>;
 
-/// What the resolvers read.
-struct Reads {
-    gonk: Arc<dyn Gonk>,
-    places: Arc<Semaphore>,
-    patience: Duration,
-    viewer: String,
+/// What T3 is shown that gonk does not say.
+#[derive(Debug, Clone)]
+pub struct Site {
+    /// The name of the signed-in person.
+    pub viewer: String,
+    /// Where gonk's own pages are, with no slash at the end.
+    pub page: String,
 }
 
-impl Reads {
-    /// Lists the ledgers, on a thread that may block.
-    async fn teams(&self) -> Result<Vec<GonkTeam>, GonkError> {
-        let read = async {
-            let place = Arc::clone(&self.places).acquire_owned().await;
-            let gonk = Arc::clone(&self.gonk);
-            tokio::task::spawn_blocking(move || {
-                // The place is given back when the read ends, not when T3 stops waiting.
-                let _place = place;
-                gonk.teams()
-            })
-            .await
-        };
-        match tokio::time::timeout(self.patience, read).await {
-            Ok(Ok(teams)) => teams,
-            Ok(Err(_)) => Err(GonkError(
-                "Reading the ledgers from gonk failed.".to_string(),
-            )),
-            Err(_) => Err(GonkError(format!(
-                "gonk did not list its ledgers within {} seconds. Try again in a moment.",
-                self.patience.as_secs()
-            ))),
-        }
-    }
-}
-
-/// What one request has read. A request may name `teams` many times, and gonk is asked once.
-#[derive(Default)]
-struct Once {
-    teams: OnceCell<Result<Vec<GonkTeam>, GonkError>>,
-}
-
-/// Answers one request.
+/// Answers one request. A sentence is in the answer once, however many fields it is the answer to.
 pub async fn answer(schema: &AdapterSchema, request: Request) -> Response {
-    schema.execute(request.data(Once::default())).await
+    let mut answer = schema.execute(request.data(Asked::now())).await;
+    let mut said = HashSet::new();
+    answer.errors.retain(|e| said.insert(e.message.clone()));
+    answer
 }
 
-/// The schema over a gonk. `viewer` is the name T3 shows for the signed-in person.
-pub fn schema(gonk: Arc<dyn Gonk>, viewer: String) -> AdapterSchema {
-    schema_with_patience(gonk, viewer, PATIENCE)
+/// The schema over a gonk.
+pub fn schema(gonk: Arc<dyn Gonk>, site: Site) -> AdapterSchema {
+    schema_with_patience(gonk, site, PATIENCE)
 }
 
 /// [`schema`] with another [`PATIENCE`], for a test that cannot wait that long.
-pub fn schema_with_patience(
-    gonk: Arc<dyn Gonk>,
-    viewer: String,
-    patience: Duration,
-) -> AdapterSchema {
+pub fn schema_with_patience(gonk: Arc<dyn Gonk>, site: Site, patience: Duration) -> AdapterSchema {
     Schema::build(Query, Mutation, EmptySubscription)
-        .data(Reads {
-            gonk,
-            places: Arc::new(Semaphore::new(MAX_READS)),
-            patience,
-            viewer,
-        })
+        .data(Reads::new(gonk, patience))
+        .data(site)
+        .extension(Charge)
         .disable_introspection()
         .finish()
 }
 
-fn not_built<T>() -> Result<T> {
-    Err(Error::new(NOT_BUILT))
-}
-
 fn read_only<T>() -> Result<T> {
     Err(Error::new(READ_ONLY))
+}
+
+fn said(why: GonkError) -> Error {
+    Error::new(why.0)
+}
+
+/// The page size T3 asks for, if Linear would accept it.
+fn page_size(first: i32) -> Result<usize> {
+    usize::try_from(first)
+        .ok()
+        .filter(|n| (1..=MAX_PAGE).contains(n))
+        .ok_or_else(|| Error::new(format!("`first` must be from 1 to {MAX_PAGE}.")))
+}
+
+/// An argument as it arrived, with its variables filled in.
+fn sent(ctx: &Context<'_>, argument: &str) -> Result<Value> {
+    let arguments = ctx.field().arguments()?;
+    let found = arguments.into_iter().find(|(name, _)| name == argument);
+    Ok(found.map_or(Value::Null, |(_, value)| value))
+}
+
+/// Where a page starts.
+fn start(list: &str, after: Option<&str>) -> Result<usize> {
+    match after {
+        None => Ok(0),
+        Some(after) => cursor::read(list, after).ok_or_else(|| Error::new(NO_CURSOR)),
+    }
+}
+
+/// How a page ends, when the next one would start at `next` of `total`.
+fn page_info(list: &str, next: usize, total: usize) -> Result<PageInfo> {
+    if next >= total {
+        return Ok(PageInfo::LAST);
+    }
+    let cursor = cursor::write(list, next).ok_or_else(|| Error::new(NO_CURSOR))?;
+    Ok(PageInfo {
+        has_next_page: true,
+        end_cursor: Some(cursor),
+    })
+}
+
+/// The issue T3 names, by a key such as `MYAPP-12` or by the id this adapter gave it. A ledger T3 is
+/// not shown and an item that is not there are one answer, which T3 knows by the words "not found".
+async fn find(ctx: &Context<'_>, id: &str) -> Result<Issue> {
+    if let Some(issue) = look(ctx, id).await? {
+        return Ok(issue);
+    }
+    Err(Error::new(format!(
+        "The issue `{}` was not found in the ledgers T3 is shown.",
+        brief(id)
+    )))
+}
+
+async fn look(ctx: &Context<'_>, id: &str) -> Result<Option<Issue>> {
+    let Some(name) = Name::read(id) else {
+        return Ok(None);
+    };
+    let (reads, asked) = (ctx.data::<Reads>()?, ctx.data::<Asked>()?);
+    let teams = asked.teams(reads).await.map_err(said)?;
+    let team = teams.iter().find(|team| match &name {
+        Name::Key(code, _) => team.code.eq_ignore_ascii_case(code),
+        Name::Iri(ledger, _) => team.ledger == *ledger,
+    });
+    let Some(team) = team else {
+        return Ok(None);
+    };
+    let last = match &name {
+        Name::Key(_, number) => number.to_string(),
+        Name::Iri(_, last) => last.to_string(),
+    };
+    let item = asked.item(reads, &team.ledger, last).await.map_err(said)?;
+    // gonk finds an item by other names too, and only these two are an issue's.
+    let asked_for = item.filter(|item| match name {
+        Name::Key(_, number) => item.number == number,
+        Name::Iri(..) => item.iri == id,
+    });
+    Ok(asked_for.map(|item| Issue::of(team.clone(), item)))
+}
+
+/// What T3 calls an issue.
+enum Name<'a> {
+    Key(&'a str, u64),
+    /// The ledger and the last part of `urn:iki:ledger:{ledger}:item:{id}`.
+    Iri(&'a str, &'a str),
+}
+
+impl Name<'_> {
+    fn read(id: &str) -> Option<Name<'_>> {
+        if let Some(rest) = id.strip_prefix("urn:iki:ledger:") {
+            let (ledger, last) = rest.split_once(":item:")?;
+            let plain = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+            return (!last.is_empty() && last.chars().all(plain))
+                .then_some(Name::Iri(ledger, last));
+        }
+        let (code, digits) = id.split_once('-')?;
+        let number = digits.parse().ok()?;
+        // `+12` and `012` are numbers to Rust, and no key.
+        let is_key = (1..=MAX_NUMBER).contains(&number) && number.to_string() == digits;
+        is_key.then_some(Name::Key(code, number))
+    }
 }
 
 pub struct Query;
@@ -119,7 +178,7 @@ pub struct Query;
 #[Object]
 impl Query {
     async fn viewer(&self, ctx: &Context<'_>) -> Result<User> {
-        Ok(User::named(&ctx.data::<Reads>()?.viewer))
+        Ok(User::named(&ctx.data::<Site>()?.viewer))
     }
 
     async fn organization(&self) -> Organization {
@@ -134,18 +193,24 @@ impl Query {
         first: i32,
         filter: Option<TeamFilter>,
     ) -> Result<TeamConnection> {
-        if filter.is_some() {
-            return not_built();
-        }
-        let first = usize::try_from(first)
-            .ok()
-            .filter(|n| (1..=MAX_TEAMS).contains(n))
-            .ok_or_else(|| Error::new(format!("`first` must be from 1 to {MAX_TEAMS}.")))?;
-        let reads = ctx.data::<Reads>()?;
-        let once = ctx.data::<Once>()?;
-        let read = once.teams.get_or_init(|| reads.teams()).await;
-        let mut teams = read.clone().map_err(|e| Error::new(e.0))?;
-        teams.sort_by(|a, b| a.code.cmp(&b.code));
+        let first = page_size(first)?;
+        let code = match filter {
+            None => None,
+            Some(filter) => {
+                filter::no_null(&sent(ctx, "filter")?).map_err(Error::new)?;
+                let code = filter::code(filter);
+                Some(code.ok_or_else(|| {
+                    Error::new("Teams are filtered by `key.eq` and nothing else.")
+                })?)
+            }
+        };
+        let teams = ctx.data::<Asked>()?.teams(ctx.data::<Reads>()?).await;
+        let teams = teams.map_err(said)?;
+        let wanted = |team: &&GonkTeam| {
+            let is = |code: &String| team.code.eq_ignore_ascii_case(code);
+            code.as_ref().is_none_or(is)
+        };
+        let mut teams: Vec<GonkTeam> = teams.iter().filter(wanted).cloned().collect();
         if teams.len() > first {
             let left_out: Vec<&str> = teams[first..].iter().map(|t| t.ledger.as_str()).collect();
             log(&format!(
@@ -155,38 +220,106 @@ impl Query {
             teams.truncate(first);
         }
         Ok(TeamConnection {
-            nodes: teams.into_iter().map(Team::from).collect(),
+            nodes: teams.into_iter().map(Team).collect(),
         })
     }
 
     async fn issues(
         &self,
+        ctx: &Context<'_>,
         first: i32,
         after: Option<String>,
         filter: IssueFilter,
         order_by: PaginationOrderBy,
     ) -> Result<IssueConnection> {
-        let _ = (first, after, filter, order_by);
-        not_built()
+        let first = page_size(first)?;
+        let sort = match order_by {
+            PaginationOrderBy::CreatedAt => Sort::Created,
+            PaginationOrderBy::UpdatedAt => Sort::Modified,
+        };
+        let wanted = Wanted::read(filter, &sent(ctx, "filter")?).map_err(Error::new)?;
+        let (reads, asked) = (ctx.data::<Reads>()?, ctx.data::<Asked>()?);
+        let teams = asked.teams(reads).await.map_err(said)?;
+        let is = |team: &&GonkTeam| team.code.eq_ignore_ascii_case(&wanted.code);
+        let team = teams.iter().find(is).ok_or_else(|| {
+            Error::new(format!(
+                "T3 is shown no ledger with the code `{}`. It is shown those that have a code \
+                 and that gonk lets this adapter read.",
+                brief(&wanted.code)
+            ))
+        })?;
+        let list = wanted.describe(&team.ledger, sort);
+        let offset = start(&list, after.as_deref())?;
+        if wanted.nothing {
+            return Ok(IssueConnection {
+                nodes: Vec::new(),
+                page_info: PageInfo::LAST,
+            });
+        }
+
+        // The item searched for by its number leads the first page. gonk may also list it for its
+        // text, on any page, so it is left out of those.
+        let lead = match wanted.number().filter(|_| after.is_none()) {
+            None => None,
+            Some(number) => {
+                let item = asked.item(reads, &team.ledger, number.to_string()).await;
+                item.map_err(said)?.filter(|item| wanted.admits(item))
+            }
+        };
+        let room = first - usize::from(lead.is_some());
+        let mut ask = wanted.ask(&team.ledger, sort, room.max(1));
+        ask.offset = offset;
+        let page = asked.page(reads, ask).await.map_err(said)?;
+        let listed = page.items.iter().take(room);
+        let others = listed.filter(|item| Some(item.number) != wanted.number());
+        let nodes = lead.iter().chain(others);
+        Ok(IssueConnection {
+            nodes: nodes
+                .map(|item| Issue::of(team.clone(), item.clone()))
+                .collect(),
+            page_info: page_info(&list, offset + room, page.total)?,
+        })
     }
 
-    async fn issue(&self, id: String) -> Result<Issue> {
-        let _ = id;
-        not_built()
+    async fn issue(&self, ctx: &Context<'_>, id: String) -> Result<Issue> {
+        find(ctx, &id).await
     }
 
-    async fn comment(&self, id: String) -> Result<Comment> {
-        let _ = id;
-        not_built()
+    async fn comment(&self, ctx: &Context<'_>, id: String) -> Result<Comment> {
+        // A comment's id starts with its issue's, because gonk has no way from the one to the other.
+        if let Some((issue, comment)) = id.split_once('#') {
+            if let Some(issue) = look(ctx, issue).await? {
+                let at = issue.item.comments.iter().position(|c| c.id == comment);
+                if let Some(at) = at {
+                    return Ok(Comment { issue, at });
+                }
+            }
+        }
+        Err(Error::new(format!(
+            "The comment `{}` was not found in the ledgers T3 is shown.",
+            brief(&id)
+        )))
     }
 
+    /// Labels that belong to no team, of which gonk has none.
     async fn issue_labels(
         &self,
+        ctx: &Context<'_>,
         first: i32,
         filter: IssueLabelFilter,
     ) -> Result<IssueLabelConnection> {
-        let _ = (first, filter);
-        not_built()
+        page_size(first)?;
+        filter::no_null(&sent(ctx, "filter")?).map_err(Error::new)?;
+        let no_team = filter.team.and_then(|team| team.is_null) == Some(true);
+        if !no_team || filter.name.is_some() {
+            return Err(Error::new(
+                "The only labels listed outside a team are those with `team.null` true.",
+            ));
+        }
+        Ok(IssueLabelConnection {
+            nodes: Vec::new(),
+            page_info: PageInfo::LAST,
+        })
     }
 }
 
@@ -249,43 +382,52 @@ pub struct Organization {
     pub url_key: String,
 }
 
-#[derive(SimpleObject)]
-#[graphql(complex)]
-pub struct Team {
-    pub id: ID,
-    pub key: String,
-    pub name: String,
-}
+pub struct Team(GonkTeam);
 
-impl From<GonkTeam> for Team {
-    fn from(team: GonkTeam) -> Team {
-        Team {
-            id: ID(team.ledger.clone()),
-            key: team.code,
-            name: team.ledger,
-        }
-    }
-}
-
-#[ComplexObject]
+#[Object]
 impl Team {
+    async fn id(&self) -> ID {
+        ID(self.0.ledger.clone())
+    }
+
+    async fn key(&self) -> &str {
+        &self.0.code
+    }
+
+    async fn name(&self) -> &str {
+        &self.0.ledger
+    }
+
     async fn states(&self, first: i32) -> Result<WorkflowStateConnection> {
-        let _ = first;
-        not_built()
+        let first = page_size(first)?;
+        let all = WorkflowState::ALL.len();
+        Ok(WorkflowStateConnection {
+            nodes: WorkflowState::ALL.into_iter().take(first).collect(),
+            page_info: PageInfo::cut_at(first, all),
+        })
     }
 
-    async fn labels(&self, first: i32) -> Result<IssueLabelConnection> {
-        let _ = first;
-        not_built()
+    async fn labels(&self, ctx: &Context<'_>, first: i32) -> Result<IssueLabelConnection> {
+        let first = page_size(first)?;
+        let asked = ctx.data::<Asked>()?;
+        let labels = asked.labels(ctx.data::<Reads>()?, &self.0.ledger).await;
+        let labels = labels.map_err(said)?;
+        let mut listed = IssueLabelConnection::of(asked, &labels.names, first)?;
+        listed.page_info.has_next_page |= labels.cut_short;
+        Ok(listed)
     }
 
+    /// gonk has no list of people.
     async fn members(&self, first: i32) -> Result<UserConnection> {
-        let _ = first;
-        not_built()
+        page_size(first)?;
+        Ok(UserConnection {
+            nodes: Vec::new(),
+            page_info: PageInfo::LAST,
+        })
     }
 
-    async fn templates(&self) -> Result<TemplateConnection> {
-        not_built()
+    async fn templates(&self) -> TemplateConnection {
+        TemplateConnection { nodes: Vec::new() }
     }
 }
 
@@ -294,47 +436,158 @@ pub struct TeamConnection {
     pub nodes: Vec<Team>,
 }
 
-#[derive(SimpleObject)]
-#[graphql(complex)]
+/// An item. What is asked of it is copied from it, and nothing else.
+#[derive(Clone)]
 pub struct Issue {
-    pub id: ID,
-    pub identifier: String,
-    pub number: f64,
-    pub title: String,
-    pub description: Option<String>,
-    pub url: String,
-    pub created_at: DateTime,
-    pub updated_at: DateTime,
-    pub completed_at: Option<DateTime>,
-    pub canceled_at: Option<DateTime>,
-    pub state: WorkflowState,
-    pub team: Team,
-    pub creator: Option<User>,
-    pub bot_actor: Option<ActorBot>,
-    pub assignee: Option<User>,
-    pub reactions: Vec<Reaction>,
+    team: GonkTeam,
+    item: Arc<Item>,
 }
 
-#[ComplexObject]
 impl Issue {
-    async fn labels(&self, first: Option<i32>) -> Result<IssueLabelConnection> {
-        let _ = first;
-        not_built()
+    fn of(team: GonkTeam, item: Arc<Item>) -> Issue {
+        Issue { team, item }
     }
 
+    fn page(&self, ctx: &Context<'_>) -> Result<String> {
+        let page = &ctx.data::<Site>()?.page;
+        Ok(format!(
+            "{page}/l/{}/item/{}",
+            self.team.ledger, self.item.number
+        ))
+    }
+
+    /// A list comes without its items' text, and reading each of them would be a read for each.
+    fn has(&self, part: &str, field: &str) -> Result<()> {
+        if self.item.omits(part) {
+            return Err(Error::new(format!(
+                "A list of issues has no `{field}`. Ask for one issue at a time."
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[Object]
+impl Issue {
+    async fn id(&self) -> ID {
+        ID(self.item.iri.clone())
+    }
+
+    async fn identifier(&self) -> String {
+        format!("{}-{}", self.team.code, self.item.number)
+    }
+
+    async fn number(&self) -> f64 {
+        self.item.number as f64
+    }
+
+    async fn title(&self) -> &str {
+        &self.item.title
+    }
+
+    async fn description(&self) -> Result<Option<&str>> {
+        self.has("body", "description")?;
+        Ok(Some(&self.item.body))
+    }
+
+    async fn url(&self, ctx: &Context<'_>) -> Result<String> {
+        self.page(ctx)
+    }
+
+    async fn created_at(&self) -> DateTime {
+        DateTime(self.item.created.clone())
+    }
+
+    async fn updated_at(&self) -> DateTime {
+        DateTime(self.item.modified.clone())
+    }
+
+    /// gonk's item does not say when it was closed.
+    async fn completed_at(&self) -> Option<DateTime> {
+        None
+    }
+
+    async fn canceled_at(&self) -> Option<DateTime> {
+        None
+    }
+
+    async fn state(&self) -> WorkflowState {
+        WorkflowState::of(&self.item)
+    }
+
+    async fn team(&self) -> Team {
+        Team(self.team.clone())
+    }
+
+    async fn creator(&self) -> Option<User> {
+        self.item.author.as_deref().map(User::named)
+    }
+
+    async fn bot_actor(&self) -> Option<ActorBot> {
+        None
+    }
+
+    /// Whoever has claimed the item.
+    async fn assignee(&self) -> Option<User> {
+        let claim = self.item.claim.as_ref();
+        claim.map(|claim| User::named(&claim.holder))
+    }
+
+    async fn reactions(&self) -> Vec<Reaction> {
+        Vec::new()
+    }
+
+    /// Without `first`, every one of them.
+    async fn labels(&self, ctx: &Context<'_>, first: Option<i32>) -> Result<IssueLabelConnection> {
+        let labels = &self.item.labels;
+        let first = first.map_or(Ok(labels.len()), page_size)?;
+        if labels.len() > first {
+            log(&format!(
+                "T3 reads at most {first} labels of {}-{}, which has {}.",
+                self.team.code,
+                self.item.number,
+                labels.len()
+            ));
+        }
+        IssueLabelConnection::of(ctx.data::<Asked>()?, labels, first)
+    }
+
+    /// The oldest first, as gonk has them.
     async fn comments(
         &self,
+        ctx: &Context<'_>,
         first: i32,
         after: Option<String>,
         order_by: PaginationOrderBy,
     ) -> Result<CommentConnection> {
-        let _ = (first, after, order_by);
-        not_built()
+        let first = page_size(first)?;
+        self.has("comments", "comments")?;
+        if order_by != PaginationOrderBy::CreatedAt {
+            return Err(Error::new(
+                "Comments are listed by `createdAt` and nothing else.",
+            ));
+        }
+        let list = format!("the comments of {}", self.item.iri);
+        let offset = start(&list, after.as_deref())?;
+        let total = self.item.comments.len();
+        let next = offset + first;
+        let listed = offset..next.min(total);
+        let length = listed.len() * (FIELD + size_of::<Comment>());
+        ctx.data::<Asked>()?.charge(length).map_err(Error::new)?;
+        Ok(CommentConnection {
+            nodes: listed
+                .map(|at| Comment {
+                    issue: self.clone(),
+                    at,
+                })
+                .collect(),
+            page_info: page_info(&list, next, total)?,
+        })
     }
 
     async fn attachments(&self, first: i32) -> Result<AttachmentConnection> {
-        let _ = first;
-        not_built()
+        page_size(first)?;
+        Ok(AttachmentConnection { nodes: Vec::new() })
     }
 
     async fn history(
@@ -342,8 +595,10 @@ impl Issue {
         first: i32,
         order_by: PaginationOrderBy,
     ) -> Result<IssueHistoryConnection> {
-        let _ = (first, order_by);
-        not_built()
+        // An empty list is in every order.
+        let _ = order_by;
+        page_size(first)?;
+        Ok(IssueHistoryConnection { nodes: Vec::new() })
     }
 }
 
@@ -353,16 +608,51 @@ pub struct IssueConnection {
     pub page_info: PageInfo,
 }
 
-#[derive(SimpleObject)]
+/// One comment of an item, by its place among them.
 pub struct Comment {
-    pub id: ID,
-    pub body: String,
-    pub created_at: DateTime,
-    pub url: String,
-    pub user: Option<User>,
-    pub bot_actor: Option<ActorBot>,
-    pub reactions: Vec<Reaction>,
-    pub issue: Option<Issue>,
+    issue: Issue,
+    at: usize,
+}
+
+impl Comment {
+    fn comment(&self) -> &crate::items::Comment {
+        &self.issue.item.comments[self.at]
+    }
+}
+
+#[Object]
+impl Comment {
+    async fn id(&self) -> ID {
+        ID(format!("{}#{}", self.issue.item.iri, self.comment().id))
+    }
+
+    async fn body(&self) -> &str {
+        &self.comment().text
+    }
+
+    async fn created_at(&self) -> DateTime {
+        DateTime(self.comment().time.clone())
+    }
+
+    async fn url(&self, ctx: &Context<'_>) -> Result<String> {
+        Ok(format!("{}#{}", self.issue.page(ctx)?, self.comment().id))
+    }
+
+    async fn user(&self) -> Option<User> {
+        self.comment().author.as_deref().map(User::named)
+    }
+
+    async fn bot_actor(&self) -> Option<ActorBot> {
+        None
+    }
+
+    async fn reactions(&self) -> Vec<Reaction> {
+        Vec::new()
+    }
+
+    async fn issue(&self) -> Option<Issue> {
+        Some(self.issue.clone())
+    }
 }
 
 #[derive(SimpleObject)]
@@ -371,13 +661,57 @@ pub struct CommentConnection {
     pub page_info: PageInfo,
 }
 
+/// One of five states that every ledger has. gonk's own are open and closed, and T3 sorts and
+/// filters by the `type` Linear gives a state.
 #[derive(SimpleObject)]
 pub struct WorkflowState {
-    pub id: ID,
-    pub name: String,
+    pub id: &'static str,
+    pub name: &'static str,
     #[graphql(name = "type")]
-    pub kind: String,
+    pub kind: &'static str,
     pub position: f64,
+}
+
+impl WorkflowState {
+    const OPEN: WorkflowState = WorkflowState::new(0.0, "gonk-open", "Open", "unstarted");
+    const CLAIMED: WorkflowState = WorkflowState::new(1.0, "gonk-claimed", "Claimed", "started");
+    const DONE: WorkflowState = WorkflowState::new(2.0, "gonk-done", "Done", "completed");
+    const DROPPED: WorkflowState =
+        WorkflowState::new(3.0, "gonk-dropped", "Closed without work", "canceled");
+    const DUPLICATE: WorkflowState =
+        WorkflowState::new(4.0, "gonk-duplicate", "Duplicate", "duplicate");
+    const ALL: [WorkflowState; 5] = [
+        WorkflowState::OPEN,
+        WorkflowState::CLAIMED,
+        WorkflowState::DONE,
+        WorkflowState::DROPPED,
+        WorkflowState::DUPLICATE,
+    ];
+
+    const fn new(
+        position: f64,
+        id: &'static str,
+        name: &'static str,
+        kind: &'static str,
+    ) -> WorkflowState {
+        WorkflowState {
+            id,
+            name,
+            kind,
+            position,
+        }
+    }
+
+    fn of(item: &Item) -> WorkflowState {
+        match (item.status, item.closed_reason.as_deref()) {
+            (Status::Open, _) if item.claim.is_some() => WorkflowState::CLAIMED,
+            (Status::Open, _) => WorkflowState::OPEN,
+            (Status::Closed, Some("done")) => WorkflowState::DONE,
+            (Status::Closed, Some("duplicate")) => WorkflowState::DUPLICATE,
+            // Closed for a reason of the ledger's own, or for none, is not known to be done.
+            (Status::Closed, _) => WorkflowState::DROPPED,
+        }
+    }
 }
 
 #[derive(SimpleObject)]
@@ -390,14 +724,41 @@ pub struct WorkflowStateConnection {
 pub struct IssueLabel {
     pub id: ID,
     pub name: String,
-    pub color: String,
+    pub color: &'static str,
     pub description: Option<String>,
+}
+
+impl IssueLabel {
+    fn named(name: &str) -> IssueLabel {
+        IssueLabel {
+            id: ID(format!("label:{name}")),
+            name: name.to_string(),
+            color: COLOR,
+            description: None,
+        }
+    }
 }
 
 #[derive(SimpleObject)]
 pub struct IssueLabelConnection {
     pub nodes: Vec<IssueLabel>,
     pub page_info: PageInfo,
+}
+
+impl IssueLabelConnection {
+    /// The first of these labels. They are copied here, so they are counted here as well as when
+    /// the library resolves them: a query may ask for them and read none.
+    fn of(asked: &Asked, names: &[String], first: usize) -> Result<IssueLabelConnection> {
+        let listed = &names[..first.min(names.len())];
+        let length = listed
+            .iter()
+            .map(|name| size_of::<IssueLabel>() + 2 * name.len());
+        asked.charge(length.sum()).map_err(Error::new)?;
+        Ok(IssueLabelConnection {
+            nodes: listed.iter().map(|name| IssueLabel::named(name)).collect(),
+            page_info: PageInfo::cut_at(first, names.len()),
+        })
+    }
 }
 
 #[derive(SimpleObject)]
@@ -475,6 +836,22 @@ pub struct TemplateConnection {
 pub struct PageInfo {
     pub has_next_page: bool,
     pub end_cursor: Option<String>,
+}
+
+impl PageInfo {
+    const LAST: PageInfo = PageInfo {
+        has_next_page: false,
+        end_cursor: None,
+    };
+
+    /// The end of a list T3 reads one page of. It shows that there is more, and the list takes no
+    /// cursor, so there is none to give.
+    fn cut_at(first: usize, total: usize) -> PageInfo {
+        PageInfo {
+            has_next_page: total > first,
+            end_cursor: None,
+        }
+    }
 }
 
 /// A time in ISO 8601, as gonk wrote it.

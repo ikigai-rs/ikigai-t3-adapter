@@ -5,6 +5,7 @@
 //! t3-adapter.port = 1071          # this is the default; 0 takes any free port
 //! t3-adapter.viewer = "robin"     # who "assigned to me" means in T3
 //! t3-adapter.gonk = "127.0.0.1:1062"        # gonk's QUIC door; this is the default
+//! t3-adapter.gonk-page = "http://localhost:1062"  # gonk's own pages, which T3 links to
 //! t3-adapter.cert-dir = "t3-adapter/gonk"   # what `ikigai-gonk client add` wrote; the default
 //! t3-adapter.server-cert = "gonk.crt"       # gonk's certificate, when it is not in cert-dir
 //! ```
@@ -20,6 +21,7 @@ const NAME: &str = "t3-adapter";
 const PORT: &str = "t3-adapter.port";
 const VIEWER: &str = "t3-adapter.viewer";
 const GONK: &str = "t3-adapter.gonk";
+const GONK_PAGE: &str = "t3-adapter.gonk-page";
 const CERT_DIR: &str = "t3-adapter.cert-dir";
 const SERVER_CERT: &str = "t3-adapter.server-cert";
 
@@ -42,6 +44,8 @@ pub struct Settings {
     pub viewer: String,
     /// Where gonk's QUIC door is.
     pub gonk: SocketAddr,
+    /// Where gonk's own pages are, with no slash at the end. T3 opens an item there.
+    pub gonk_page: String,
     /// The folder with this program's certificate and private key.
     pub cert_dir: PathBuf,
     /// The certificate gonk must present.
@@ -75,6 +79,7 @@ fn parse(text: &str, home: &Path) -> Result<Settings, String> {
     let mut port = None;
     let mut viewer = None;
     let mut gonk = None;
+    let mut gonk_page = None;
     let mut cert_dir = None;
     let mut server_cert = None;
     for line in text.lines().map(str::trim) {
@@ -93,13 +98,14 @@ fn parse(text: &str, home: &Path) -> Result<Settings, String> {
             PORT => &mut port,
             VIEWER => &mut viewer,
             GONK => &mut gonk,
+            GONK_PAGE => &mut gonk_page,
             CERT_DIR => &mut cert_dir,
             SERVER_CERT => &mut server_cert,
             _ => {
                 return Err(format!(
                     "`{key}` is not a setting of this program, which reads {PORT}, {VIEWER}, \
-                     {GONK}, {CERT_DIR} and {SERVER_CERT}. It always listens on 127.0.0.1, and no \
-                     setting changes that."
+                     {GONK}, {GONK_PAGE}, {CERT_DIR} and {SERVER_CERT}. It always listens on \
+                     127.0.0.1, and no setting changes that."
                 ))
             }
         };
@@ -111,10 +117,12 @@ fn parse(text: &str, home: &Path) -> Result<Settings, String> {
         Some(value) => read_path(CERT_DIR, &value, home)?,
         None => home.join(NAME).join("gonk"),
     };
+    let gonk = gonk.map_or(Ok(DEFAULT_GONK), |v| read_gonk(&v))?;
     Ok(Settings {
         port: port.map_or(Ok(DEFAULT_PORT), |v| read_port(&v))?,
         viewer: viewer.map_or(Ok(DEFAULT_VIEWER.to_string()), |v| read_viewer(&v))?,
-        gonk: gonk.map_or(Ok(DEFAULT_GONK), |v| read_gonk(&v))?,
+        gonk,
+        gonk_page: gonk_page.map_or(Ok(page_of(gonk)), |v| read_page(&v))?,
         server_cert: match server_cert {
             Some(value) => read_path(SERVER_CERT, &value, home)?,
             None => cert_dir.join("server.crt"),
@@ -192,6 +200,40 @@ fn read_gonk(value: &toml::Value) -> Result<SocketAddr, String> {
         })
 }
 
+/// gonk's pages, as gonk has them by default: at the port of its QUIC door. On this machine they
+/// are at `localhost`, because a passkey works there and not at 127.0.0.1.
+fn page_of(gonk: SocketAddr) -> String {
+    if gonk.ip().is_loopback() {
+        format!("http://localhost:{}", gonk.port())
+    } else {
+        format!("http://{gonk}")
+    }
+}
+
+/// An origin and nothing more: an item's path is put after it.
+fn read_page(value: &toml::Value) -> Result<String, String> {
+    value
+        .as_str()
+        .map(|page| page.trim_end_matches('/'))
+        .filter(|page| {
+            let Ok(uri) = page.parse::<hyper::Uri>() else {
+                return false;
+            };
+            let web = ["http", "https"].contains(&uri.scheme_str().unwrap_or_default());
+            let host = uri.authority().is_some_and(|a| !a.as_str().contains('@'));
+            // The parser drops a `#` and what is after it.
+            web && host && uri.path() == "/" && !page.contains(['?', '#'])
+        })
+        .map(str::to_string)
+        .ok_or_else(|| {
+            format!(
+                "`{GONK_PAGE}` must be where gonk's own pages are, in quotes and with no path, \
+                 such as \"{}\".",
+                page_of(DEFAULT_GONK)
+            )
+        })
+}
+
 fn read_path(key: &str, value: &toml::Value, home: &Path) -> Result<PathBuf, String> {
     let path = value
         .as_str()
@@ -231,6 +273,7 @@ mod tests {
         assert_eq!(settings.port, DEFAULT_PORT);
         assert_eq!(settings.viewer, DEFAULT_VIEWER);
         assert_eq!(settings.gonk.to_string(), "127.0.0.1:1062");
+        assert_eq!(settings.gonk_page, "http://localhost:1062");
         let ours = Path::new("/home/robin/.config/ikigai/t3-adapter/gonk");
         assert_eq!(settings.cert_dir, ours);
         assert_eq!(settings.server_cert, ours.join("server.crt"));
@@ -243,6 +286,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(settings.gonk.to_string(), "[2001:db8::1]:1070");
+        assert_eq!(settings.gonk_page, "http://[2001:db8::1]:1070");
         assert_eq!(
             settings.server_cert,
             Path::new("/srv/laptop").join("server.crt")
@@ -255,6 +299,44 @@ mod tests {
         assert_eq!(settings.server_cert, user.join("gonk.crt"));
         let ours = Path::new("/home/robin/.config/ikigai/gonk/laptop");
         assert_eq!(settings.cert_dir, ours);
+    }
+
+    #[test]
+    fn gonks_pages_can_be_elsewhere() {
+        let page = |line: &str| parse(line).map(|settings| settings.gonk_page);
+        let at = |page: &str| format!("t3-adapter.gonk-page = \"{page}\"");
+        for origin in [
+            "https://gonk.test",
+            "http://localhost:1070",
+            "http://[::1]:80",
+        ] {
+            assert_eq!(page(&at(origin)).unwrap(), origin);
+            assert_eq!(page(&at(&format!("{origin}/"))).unwrap(), origin);
+        }
+        assert_eq!(
+            page("t3-adapter.gonk = \"[::1]:1070\"").unwrap(),
+            "http://localhost:1070"
+        );
+        for other in [
+            "",
+            "gonk.test",
+            "gonk.test:1062",
+            "/l",
+            "javascript://gonk.test",
+            "file:///l",
+            "https://gonk.test/l",
+            "https://gonk.test?a",
+            "https://gonk.test/#a",
+            "https://robin@gonk.test",
+            "https://gonk .test",
+        ] {
+            assert_eq!(
+                page(&at(other)).unwrap_err(),
+                "`t3-adapter.gonk-page` must be where gonk's own pages are, in quotes and with no \
+                 path, such as \"http://localhost:1062\".",
+                "{other}"
+            );
+        }
     }
 
     #[test]

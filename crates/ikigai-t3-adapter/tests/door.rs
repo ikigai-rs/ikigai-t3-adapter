@@ -281,7 +281,7 @@ fn a_body_over_64_kib_is_413() {
     let adapter = adapter();
     let too_large = "The request is larger than 64 KiB, the most this adapter reads.";
     let padded = |length: usize| {
-        let body = r#"{"query":"{viewer{id}}","extensions":{"a":""#;
+        let body = r#"{"query":"query T3Viewer{viewer{id}}","extensions":{"a":""#;
         let close = r#""}}"#;
         let pad = "x".repeat(length - body.len() - close.len());
         format!("{body}{pad}{close}")
@@ -387,7 +387,10 @@ fn a_query_that_is_not_graphql_is_refused_in_one_plain_line() {
 
 #[test]
 fn the_schema_is_not_for_browsing() {
-    let reply = adapter().call().query("{__schema{types{name}}}").send();
+    let reply = adapter()
+        .call()
+        .query("query T3Viewer{__schema{types{name}}}")
+        .send();
     assert!(reply.body["data"]["__schema"].is_null(), "{}", reply.body);
 }
 
