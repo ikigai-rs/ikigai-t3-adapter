@@ -155,7 +155,7 @@ impl QuicGonk {
     /// wait for gonk to allow a call at all. So the read has a thread of its own, and the limit is
     /// how long that is waited for. The thread keeps its place until its connection is closed, so
     /// reads that never end cannot pile up.
-    fn source(&self, iri: String, args: Vec<Arg>) -> Result<Answered, GonkError> {
+    fn source(&self, iri: String, args: Vec<Arg>, doing: Doing) -> Result<Answered, GonkError> {
         let until = Instant::now() + self.limit;
         let place = loop {
             match Arc::clone(&self.places).try_acquire_owned() {
@@ -172,7 +172,7 @@ impl QuicGonk {
                 // Told before the connection is dropped, because closing it takes about 80 ms.
                 Ok(connection) => {
                     let connection = connection.with_call_timeout(Some(left(until)));
-                    let _ = tell.send(gonk.ask(&connection, &iri, args, until));
+                    let _ = tell.send(gonk.ask(&connection, &iri, args, until, doing));
                 }
                 Err(why) => {
                     let _ = tell.send(Err(why));
@@ -181,7 +181,7 @@ impl QuicGonk {
         });
         told.recv_timeout(left(until)).unwrap_or_else(|e| match e {
             RecvTimeoutError::Timeout => Err(self.silent()),
-            RecvTimeoutError::Disconnected => Err(GonkError("Reading from gonk failed.".into())),
+            RecvTimeoutError::Disconnected => Err(GonkError::new("Reading from gonk failed.")),
         })
     }
 
@@ -192,6 +192,7 @@ impl QuicGonk {
         iri: &str,
         args: Vec<Arg>,
         until: Instant,
+        doing: Doing,
     ) -> Result<Answered, GonkError> {
         let iri = Iri::parse(iri).map_err(|e| self.answered(&e))?;
         let mut request = Request::new(Verb::Source, iri)
@@ -206,7 +207,7 @@ impl QuicGonk {
         let mut answer = match answer {
             Ok(answer) => answer,
             Err(Error::NotFound(_)) => return Ok(Answered::Nothing),
-            Err(e) => return Err(self.failed(&e)),
+            Err(e) => return Err(self.failed(&e, doing)),
         };
         let mut bytes = Vec::new();
         let mut part = vec![0; 64 * 1024];
@@ -215,11 +216,11 @@ impl QuicGonk {
                 Ok(0) => return Ok(Answered::Json(bytes)),
                 Ok(length) => bytes.extend_from_slice(&part[..length]),
                 Err(e) if e.kind() == ErrorKind::TimedOut => return Err(self.silent()),
-                Err(e) => return Err(self.answered(&e)),
+                Err(e) => return Err(self.lost(&e, doing)),
             }
             if bytes.len() > MAX_ANSWER {
                 // Dropping the answer tells gonk to stop sending it.
-                return Err(GonkError(format!(
+                return Err(GonkError::new(format!(
                     "gonk's answer is larger than {} KiB, the most this adapter reads.",
                     MAX_ANSWER / 1024
                 )));
@@ -233,7 +234,7 @@ impl QuicGonk {
 
     /// `ikigai-quic` gives up connecting after 5 seconds.
     fn connect(&self) -> Result<QuicResolver, GonkError> {
-        let with = self.files.load().map_err(GonkError)?;
+        let with = self.files.load().map_err(GonkError::new)?;
         ikigai_quic::connect_with(self.address, &with.identity, &with.server, self.limit).map_err(
             |e| match e.kind() {
                 ErrorKind::TimedOut => self.silent(),
@@ -244,24 +245,73 @@ impl QuicGonk {
         )
     }
 
-    fn failed(&self, e: &Error) -> GonkError {
-        match e {
-            Error::Timeout(_) => self.silent(),
-            Error::Denied(_) => self.refused(e),
-            Error::Unavailable(_) => self.unreachable(e),
-            _ => self.answered(e),
+    /// gonk's refusal of a read, by its kind and never by its words. The words go to the log.
+    ///
+    /// Nothing here is tried again: a read that ran past gonk's budget costs gonk the same the
+    /// second time, and the others are for a person, or T3's next query, to try.
+    fn failed(&self, e: &Error, doing: Doing) -> GonkError {
+        let said = match e {
+            // Most often the wait of this program's own call, which says nothing of gonk's.
+            Error::Timeout(_) => return self.silent(),
+            Error::OverBudget { .. } => format!(
+                "gonk took too long to {}. It may be busy: try again in a moment{}.",
+                doing.verb(),
+                doing.narrower()
+            ),
+            Error::RetryAfter { .. } => format!(
+                "gonk is too busy to {} now. Try again in {}.",
+                doing.verb(),
+                match e.retry_after_millis() {
+                    Some(ms) if ms > 1000 => format!("{} seconds", ms.div_ceil(1000)),
+                    Some(_) => "a second".to_string(),
+                    None => "a moment".to_string(),
+                }
+            ),
+            Error::Denied(_) => format!(
+                "gonk at {} does not let this adapter {}. On gonk's machine, `ikigai-gonk client \
+                 list` names the grant of this certificate, and `gonk/grants.json` in gonk's \
+                 config home has the ledgers of each grant.",
+                self.address,
+                doing.verb()
+            ),
+            // Most often the connection, such as one gonk closed because it does not know the
+            // certificate.
+            Error::Unavailable(_) | Error::GaveUp { .. } => self.unreachable(e).said,
+            _ => format!(
+                "gonk at {} could not {}. The log where `ikigai-t3-adapter serve` runs has gonk's \
+                 reason.",
+                self.address,
+                doing.verb()
+            ),
+        };
+        GonkError {
+            said,
+            gonk: Some(e.to_string()),
+        }
+    }
+
+    /// The answer stopped coming before its end.
+    fn lost(&self, e: &std::io::Error, doing: Doing) -> GonkError {
+        GonkError {
+            said: format!(
+                "The connection to gonk at {} was lost before gonk could {}. Try again in a \
+                 moment.",
+                self.address,
+                doing.verb()
+            ),
+            gonk: Some(e.to_string()),
         }
     }
 
     fn silent(&self) -> GonkError {
-        GonkError(format!(
+        GonkError::new(format!(
             "gonk did not answer at {}. Check that it is running there, then try again.",
             self.address
         ))
     }
 
     fn unreachable(&self, e: &dyn Display) -> GonkError {
-        GonkError(format!(
+        GonkError::new(format!(
             "gonk could not be reached at {}: {}. Check that it is running there, and that it was \
              restarted after `ikigai-gonk client add`.",
             self.address,
@@ -270,7 +320,7 @@ impl QuicGonk {
     }
 
     fn changed(&self) -> GonkError {
-        GonkError(format!(
+        GonkError::new(format!(
             "What answers at {} is not the gonk this adapter knows: its certificate is not the one \
              in {}. If gonk got a new certificate, copy its `server.crt` there again.",
             self.address,
@@ -279,7 +329,7 @@ impl QuicGonk {
     }
 
     fn refused(&self, e: &dyn Display) -> GonkError {
-        GonkError(format!(
+        GonkError::new(format!(
             "gonk at {} refused this adapter: {}. On gonk's machine, `ikigai-gonk client list` \
              names the grant of this certificate, and `gonk/grants.json` in gonk's config home has \
              the ledgers of each grant.",
@@ -289,11 +339,37 @@ impl QuicGonk {
     }
 
     fn answered(&self, e: &dyn Display) -> GonkError {
-        GonkError(format!(
+        GonkError::new(format!(
             "gonk at {} answered with an error: {}.",
             self.address,
             reason(e)
         ))
+    }
+}
+
+/// What a read is for, in the words of the sentence that says it failed.
+#[derive(Debug, Clone, Copy)]
+enum Doing {
+    Ledgers,
+    Items,
+    Item,
+}
+
+impl Doing {
+    fn verb(self) -> &'static str {
+        match self {
+            Doing::Ledgers => "list its ledgers",
+            Doing::Items => "list these items",
+            Doing::Item => "read this issue",
+        }
+    }
+
+    /// Only a list is narrowed by a filter in T3.
+    fn narrower(self) -> &'static str {
+        match self {
+            Doing::Items => ", or choose a narrower filter",
+            Doing::Ledgers | Doing::Item => "",
+        }
     }
 }
 
@@ -364,7 +440,7 @@ fn document<T: for<'a> Deserialize<'a>>(what: &str, json: &[u8]) -> Result<T, Go
 }
 
 fn unreadable(what: &str, why: &str) -> GonkError {
-    GonkError(format!(
+    GonkError::new(format!(
         "{what} cannot be read: {why}. This version of ikigai-t3-adapter may be too old for that \
          gonk."
     ))
@@ -373,7 +449,11 @@ fn unreadable(what: &str, why: &str) -> GonkError {
 impl Inventory for QuicGonk {
     fn names(&self) -> Result<Vec<String>, GonkError> {
         let what = "gonk's list of ledgers";
-        let Answered::Json(json) = self.source("urn:iki:ledger:ledgers".to_string(), Vec::new())?
+        let Answered::Json(json) = self.source(
+            "urn:iki:ledger:ledgers".to_string(),
+            Vec::new(),
+            Doing::Ledgers,
+        )?
         else {
             return Err(unreadable(what, "gonk has none"));
         };
@@ -386,7 +466,7 @@ impl Items for QuicGonk {
     fn page(&self, ask: &Ask) -> Result<Page, GonkError> {
         let what = format!("gonk's list of the items in `{}`", ask.ledger);
         let iri = format!("urn:iki:ledger:{}:items", ask.ledger);
-        let Answered::Json(json) = self.source(iri, arguments(ask))? else {
+        let Answered::Json(json) = self.source(iri, arguments(ask), Doing::Items)? else {
             return Err(unreadable(&what, "gonk has none"));
         };
         let list: ItemsDocument = document(&what, &json)?;
@@ -411,7 +491,7 @@ impl Items for QuicGonk {
     fn item(&self, ledger: &str, id: &str) -> Result<Option<Item>, GonkError> {
         let what = format!("gonk's item in `{ledger}`");
         let iri = format!("urn:iki:ledger:{ledger}:item:{id}");
-        let Answered::Json(json) = self.source(iri, Vec::new())? else {
+        let Answered::Json(json) = self.source(iri, Vec::new(), Doing::Item)? else {
             return Ok(None);
         };
         let answer: ItemDocument = document(&what, &json)?;

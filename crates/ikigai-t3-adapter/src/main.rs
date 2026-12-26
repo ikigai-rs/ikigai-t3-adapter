@@ -123,7 +123,7 @@ fn serve(home: Option<PathBuf>) -> Result<(), String> {
     // Not inside `block_on`, because it blocks.
     match ledgers.start()? {
         Ok(plan) => describe(&plan),
-        Err(why) => log(&format!("{} T3's next query tries again.", why.0)),
+        Err(why) => log(&format!("{} T3's next query tries again.", why.in_full())),
     }
     log(&format!("Listening at {}", door.url()));
     log(&format!(
@@ -220,7 +220,7 @@ fn code_set(home: Option<PathBuf>, ledger: &str, code: &str) -> Result<(), Strin
     let listed = gonk(&settings)?.0.names().map_err(|why| {
         format!(
             "{} No code was set, because one is given only to a ledger gonk lists.",
-            why.0
+            why.in_full()
         )
     })?;
     if !listed.iter().any(|name| name == ledger) {

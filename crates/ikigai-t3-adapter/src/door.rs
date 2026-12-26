@@ -15,6 +15,7 @@ use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use async_graphql::parser::types::DocumentOperations;
 use async_graphql::Request as GraphQlRequest;
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::{Body, Bytes, Incoming};
@@ -229,6 +230,15 @@ impl Desk {
         let document = document::parse(&request.query, &request.variables)
             .and_then(|document| operations::check(&document).map(|()| document))
             .map_err(|why| Refusal(StatusCode::OK, why))?;
+        // The log names the operation a read of gonk was for, and a request with one operation
+        // need not name it outside the document.
+        if let (None, DocumentOperations::Multiple(operations)) =
+            (&request.operation_name, &document.operations)
+        {
+            if operations.len() == 1 {
+                request.operation_name = operations.keys().next().map(|name| name.to_string());
+            }
+        }
         request.set_parsed_query(document);
         Ok(request)
     }

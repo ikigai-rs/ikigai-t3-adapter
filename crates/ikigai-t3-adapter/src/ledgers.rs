@@ -43,7 +43,7 @@ impl<I: Inventory> Ledgers<I> {
     /// What [`start`](Self::start) would find, with nothing written.
     pub fn look(&self) -> Result<Plan, String> {
         let codes = self.codes.load()?;
-        let names = self.names().map_err(|why| why.0)?;
+        let names = self.names().map_err(|why| why.in_full())?;
         let plan = crate::codes::plan(&codes, &names);
         no_collision(&plan)?;
         Ok(plan)
@@ -77,7 +77,10 @@ fn no_collision(plan: &Plan) -> Result<(), String> {
 impl<I: Inventory + Items> Gonk for Ledgers<I> {
     fn teams(&self) -> Result<Vec<Team>, GonkError> {
         let names = self.names()?;
-        let plan = self.codes.settle(&names, |_| Ok(())).map_err(GonkError)?;
+        let plan = self
+            .codes
+            .settle(&names, |_| Ok(()))
+            .map_err(GonkError::new)?;
         let left_out: BTreeSet<LeftOut> = plan.left_out.into_iter().collect();
         let before = std::mem::replace(&mut *self.said(), left_out.clone());
         for new in left_out.difference(&before) {
@@ -144,7 +147,7 @@ mod tests {
         }
 
         fn fails(&self) {
-            *self.ledgers.gonk.0.lock().unwrap() = Err(GonkError("gonk is down.".to_string()));
+            *self.ledgers.gonk.0.lock().unwrap() = Err(GonkError::new("gonk is down.".to_string()));
         }
 
         fn shown(&self) -> Vec<String> {
@@ -198,7 +201,7 @@ mod tests {
         let before = scene.file();
         assert!(before.is_some());
         scene.fails();
-        let down = GonkError("gonk is down.".to_string());
+        let down = GonkError::new("gonk is down.".to_string());
         assert_eq!(scene.ledgers.start(), Ok(Err(down.clone())));
         assert_eq!(scene.ledgers.teams(), Err(down));
         assert_eq!(scene.file(), before);

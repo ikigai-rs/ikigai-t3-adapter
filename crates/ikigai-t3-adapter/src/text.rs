@@ -34,8 +34,18 @@ const BRIEF: usize = 300;
 /// assert_eq!(brief(&"x".repeat(1000)).chars().count(), 301);
 /// ```
 pub fn brief(text: &str) -> String {
-    let mut start = plain(&text.chars().take(BRIEF + 1).collect::<String>());
-    if let Some((end, _)) = start.char_indices().nth(BRIEF) {
+    cut(text, BRIEF)
+}
+
+/// [`plain`], cut short after `most` characters.
+///
+/// ```
+/// use ikigai_t3_adapter::text::cut;
+/// assert_eq!(cut("abc\n", 2), "ab…");
+/// ```
+pub fn cut(text: &str, most: usize) -> String {
+    let mut start = plain(&text.chars().take(most + 1).collect::<String>());
+    if let Some((end, _)) = start.char_indices().nth(most) {
         start.truncate(end);
         start.push('…');
     }

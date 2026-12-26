@@ -24,6 +24,8 @@ pub enum Answer {
     Each(Vec<(&'static str, String)>),
     NotFound,
     Denied(String),
+    /// Refuses the read of this name with this error, and answers the others as `Each` does.
+    Refuses(&'static str, fn() -> Error, Vec<(&'static str, String)>),
     /// Says nothing for this long, then lists no ledger.
     Silence(Duration),
     /// Sends spaces, this many at a time with a pause between, for longer than anyone should wait:
@@ -247,6 +249,12 @@ impl Endpoint for Everything {
         let body = match answer {
             Answer::Text(text) => Body::from(text.into_bytes()),
             Answer::Each(answers) => {
+                let mut answers = answers.into_iter();
+                let (_, text) = answers.find(|(n, _)| *n == name).ok_or_else(nothing)?;
+                Body::from(text.into_bytes())
+            }
+            Answer::Refuses(refused, error, _) if refused == name => return Err(error()),
+            Answer::Refuses(_, _, answers) => {
                 let mut answers = answers.into_iter();
                 let (_, text) = answers.find(|(n, _)| *n == name).ok_or_else(nothing)?;
                 Body::from(text.into_bytes())
