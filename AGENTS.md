@@ -17,10 +17,6 @@ this file.
 - **Bound a request before the library walks it**, as the library will see it: with every fragment
   and variable written out where it is used. A stack overflow aborts the whole process, so a new
   recursive path gets a case in `tests/program.rs`, where the adapter is a child process.
-- **One request makes at most three reads of gonk**, through `Asked` in `reads.rs`, and never one for
-  each item of a list. What its answer costs is charged there too.
-- **Nothing T3 asks for is dropped quietly.** A filter, an order or a page that gonk cannot be asked for
-  is refused with a sentence, and a read that failed is an error, never an empty list.
 - **Never send a person to `key new` for something a new key cannot fix**, such as a file that could
   not be read just now.
 - **T3 hides our words behind 401 and 403.** It shows both as "Linear rejected the API key". Only a
