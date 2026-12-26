@@ -253,9 +253,11 @@ fn a_list_holds_what_its_filter_says() {
 
     // An item has one claim, so nothing is claimed by two people. That is an answer, and the ledger
     // is still checked.
-    let two = json!({ "assignee": person("robin"), "and": [{ "assignee": person("sam") }] });
-    assert!(adapter.list(two.clone()).is_empty());
-    let mut elsewhere = listing(two);
+    let two = |one: &str, other: &str| json!({ "assignee": person(one), "and": [{ "assignee": person(other) }] });
+    assert!(adapter.list(two("robin", "sam")).is_empty());
+    assert!(adapter.list(two("sam", "robin")).is_empty());
+    assert_eq!(adapter.list(two("robin", "robin")), ["MYAPP-3", "MYAPP-2"]);
+    let mut elsewhere = listing(two("robin", "sam"));
     elsewhere["filter"]["team"]["key"]["eq"] = json!("NONE");
     assert!(adapter.refused("T3Issues", elsewhere).contains("`NONE`"));
 }
@@ -708,7 +710,11 @@ fn what_t3_is_not_shown_is_not_found_in_the_same_words() {
         comments: comments(1),
         ..item(1, "Hidden")
     };
-    let adapter = Adapter::start(FakeGonk::holding(vec![item(12, "Shown"), hidden]));
+    let shown = Item {
+        comments: comments(1),
+        ..item(12, "Shown")
+    };
+    let adapter = Adapter::start(FakeGonk::holding(vec![shown, hidden]));
     let no_issue = |id: &str| format!("The issue `{id}` was not found in the ledgers T3 is shown.");
     let long = format!("MYAPP-{}", "9".repeat(5_000));
     for id in [
@@ -717,7 +723,7 @@ fn what_t3_is_not_shown_is_not_found_in_the_same_words() {
         "NOSUCH-1",
         "urn:iki:ledger:secret:item:01hidden",
         "urn:iki:ledger:nosuch:item:01hidden",
-        "urn:iki:ledger:my-app:item:01hidden",
+        "urn:iki:ledger:my-app:item:01nosuch",
         // gonk would find item 12 by these, and they are not what an issue is called.
         "urn:iki:ledger:my-app:item:12",
         "urn:iki:ledger:my-app:item:",
@@ -740,16 +746,21 @@ fn what_t3_is_not_shown_is_not_found_in_the_same_words() {
     assert!(refused.len() < 400 && refused.contains("not found"));
     let refused = adapter.refused("T3IssueReactions", json!({ "id": "A\u{1b}[2J" }));
     assert_eq!(refused, no_issue("A\\u{1b}[2J"));
-    // The hidden ledger was never asked for.
-    for read in adapter.gonk.reads.lock().unwrap().iter() {
-        let Asked::Item(ledger, _) = read else {
-            panic!("{read:?}")
-        };
-        assert_eq!(ledger, "my-app");
-    }
+    // The hidden ledger was never asked for, and neither was a name no issue has.
+    let mut read: Vec<_> = std::mem::take(&mut *adapter.gonk.reads.lock().unwrap())
+        .into_iter()
+        .map(|read| match read {
+            Asked::Item(ledger, id) => (ledger, id),
+            Asked::Page(ask) => panic!("{ask:?}"),
+        })
+        .collect();
+    read.sort();
+    read.dedup();
+    let mine = |id: &str| ("my-app".to_string(), id.to_string());
+    assert_eq!(read, [mine("01nosuch"), mine("12"), mine("99")]);
 
     let hidden = "urn:iki:ledger:secret:item:01hidden#urn:iki:ledger:my-app:comment:01test1";
-    let absent = "urn:iki:ledger:my-app:item:01test12#urn:iki:ledger:my-app:comment:01test1";
+    let absent = "urn:iki:ledger:my-app:item:01test12#urn:iki:ledger:my-app:comment:01test9";
     for id in [hidden, absent, "MYAPP-12", "", "#"] {
         assert_eq!(
             adapter.refused("T3CommentReactions", json!({ "id": id })),
@@ -984,6 +995,11 @@ fn one_request_makes_three_reads_at_most() {
     let (reply, reads) = asked(&format!("query T3Issue{{{same}}}"));
     assert_eq!(reply.body["data"]["a20"]["title"], "An item 12");
     assert_eq!(reads, 2);
+    // Nothing is read for an answer that is an error already.
+    let failed = "query T3Issue{teams(first:0){nodes{id}} issue(id:\"MYAPP-1\"){id}}";
+    let (reply, reads) = asked(failed);
+    assert_eq!(reply.refusal(), "`first` must be from 1 to 250.");
+    assert_eq!(reads, 0);
     // T3's own longest takes three, and is answered.
     let before = adapter.gonk.asked.load(Ordering::SeqCst);
     adapter.data("T3Issues", listing(json!({ "or": number("12", 12) })));
