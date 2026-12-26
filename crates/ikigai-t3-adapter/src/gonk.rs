@@ -1,5 +1,7 @@
 //! What the adapter reads from gonk, as traits, so the door and the schema are tested without one.
 
+use crate::items::{Ask, Item, Page};
+
 /// A ledger the adapter may read, with the short code T3 shows for it. T3 calls this a team.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Team {
@@ -17,9 +19,18 @@ pub struct GonkError(pub String);
 /// at a time, and stops waiting for one that takes too long.
 ///
 /// There is no write here, and a read-only adapter adds none.
-pub trait Gonk: Send + Sync + 'static {
+pub trait Gonk: Items {
     /// Every ledger T3 is shown, in any order.
     fn teams(&self) -> Result<Vec<Team>, GonkError>;
+}
+
+/// The items of one ledger. The caller has checked that T3 is shown that ledger.
+pub trait Items: Send + Sync + 'static {
+    fn page(&self, ask: &Ask) -> Result<Page, GonkError>;
+
+    /// The whole item, with its text and every comment. `id` is its number or the last part of its
+    /// IRI. `None` is gonk's word that there is no such item, and never a read that failed.
+    fn item(&self, ledger: &str, id: &str) -> Result<Option<Item>, GonkError>;
 }
 
 /// gonk's own list of ledgers, before any has a code.

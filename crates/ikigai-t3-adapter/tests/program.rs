@@ -77,8 +77,8 @@ fn no_setting_opens_another_address() {
         (
             "t3-adapter.bind = \"0.0.0.0:0\"",
             "`t3-adapter.bind` is not a setting of this program, which reads t3-adapter.port, \
-             t3-adapter.viewer, t3-adapter.gonk, t3-adapter.cert-dir and t3-adapter.server-cert. \
-             It always listens on 127.0.0.1, and no setting changes that.",
+             t3-adapter.viewer, t3-adapter.gonk, t3-adapter.gonk-page, t3-adapter.cert-dir and \
+             t3-adapter.server-cert. It always listens on 127.0.0.1, and no setting changes that.",
         ),
         (
             "t3-adapter.host = \"0.0.0.0\"",
@@ -541,7 +541,7 @@ fn a_document_that_nests_too_deep_is_refused_and_the_process_lives() {
 fn issues(filter: &str, declared: &str, f: Value) -> Value {
     json!({
         "query": format!(
-            "query($f:IssueFilter!{declared}){{issues(first:1,filter:{filter},orderBy:createdAt)\
+            "query T3Issues($f:IssueFilter!{declared}){{issues(first:1,filter:{filter},orderBy:createdAt)\
              {{nodes{{id}}}}}}"
         ),
         "variables": { "f": f },
@@ -582,7 +582,7 @@ fn variables_that_nest_or_multiply_are_refused_before_they_are_written_out() {
     // The same three through the default a query declares, with nothing sent.
     let default = |filter: &str, default: &str| {
         let query = format!(
-            "query($f:IssueFilter={default}){{issues(first:1,filter:{filter},orderBy:createdAt)\
+            "query T3Issues($f:IssueFilter={default}){{issues(first:1,filter:{filter},orderBy:createdAt)\
              {{nodes{{id}}}}}}"
         );
         json!({ "query": query })
@@ -626,7 +626,183 @@ fn variables_that_nest_or_multiply_are_refused_before_they_are_written_out() {
         nested(MAX_VALUE_DEPTH / 2 - 1),
     );
     let reply = serving.call().body(deepest.to_string()).send();
-    assert!(reply.refusal().ends_with("cannot show their items yet."));
+    let no_ledger = "An issue list is of one ledger, named by `team.key.eq`.";
+    assert_eq!(reply.refusal(), no_ledger);
+}
+
+/// Issues hold comments and comments hold their issue, so an answer can nest as deep as a query may.
+/// Each level is a call inside a call on a worker's stack.
+#[test]
+fn an_answer_that_nests_as_deep_as_a_query_may_is_sent() {
+    let home = tempfile::tempdir().unwrap();
+    let mut serving = Serving::over(home.path(), GonkDoor::open(items(0)));
+    let mut query = "id".to_string();
+    for level in 0..4 {
+        let field = if level == 3 {
+            "issue(id:\"MYAPP-1\")"
+        } else {
+            "issue"
+        };
+        let more = format!("comments(first:1,orderBy:createdAt){{nodes{{{query}}}}}");
+        query = format!("{field}{{{more}}}");
+    }
+    let nested = format!("query T3Issue{{{query}}}");
+    let reply = serving.call().query(&nested).send();
+    let nodes = "/comments/nodes/0";
+    let deepest = format!("/data{}/id", format!("/issue{nodes}").repeat(4));
+    let id = "urn:iki:ledger:my-app:item:01test1#urn:iki:ledger:my-app:comment:01test";
+    assert_eq!(reply.body.pointer(&deepest).unwrap(), id, "{}", reply.body);
+    let deep = nested.replace(
+        "nodes{id}",
+        "nodes{issue{team{states(first:1){nodes{id}}}}}",
+    );
+    let reply = serving.call().query(&deep).send();
+    let says = "The query nests 17 levels deep, and this adapter answers at most 15.";
+    assert_eq!(reply.refusal(), says);
+    let deep = nested.replace("nodes{id}", "nodes{issue{state{id}}}");
+    let reply = serving.call().query(&deep).send();
+    assert!(reply.body.get("errors").is_none(), "{}", reply.body);
+    assert!(serving.child.try_wait().unwrap().is_none());
+}
+
+/// A gonk with the ledger `my-app`, whose list has one item, and says that it has as many more as
+/// `unreadable` that it cannot read.
+fn items(unreadable: usize) -> Answer {
+    let time = "2026-01-01T00:00:00.000Z";
+    let item = json!({
+        "number": 1, "iri": "urn:iki:ledger:my-app:item:01test1", "title": "An item", "body": "",
+        "status": "open", "closed_reason": null, "labels": [], "author": null, "claim": null,
+        "created": time, "modified": time, "comments": [{
+            "id": "urn:iki:ledger:my-app:comment:01test", "author": null, "time": time, "text": "",
+        }],
+    });
+    let bad = |n: usize| json!({ "iri": format!("urn:iki:ledger:my-app:item:bad\u{1b}{n}") });
+    let list = json!({
+        "schema": 1, "ledger": "my-app", "total": 1 + unreadable, "offset": 0, "items": [item],
+        "unreadable": (0..unreadable).map(bad).collect::<Vec<_>>(),
+    });
+    let ledgers = json!({ "schema": 1, "ledgers": [{ "name": "my-app" }] });
+    let one = json!({ "schema": 1, "ledger": "my-app", "item": item });
+    Answer::Each(vec![
+        ("urn:iki:ledger:ledgers", ledgers.to_string()),
+        ("urn:iki:ledger:my-app:items", list.to_string()),
+        ("urn:iki:ledger:my-app:item:1", one.to_string()),
+    ])
+}
+
+#[test]
+fn items_gonk_cannot_read_hide_no_other_and_are_logged_once() {
+    let home = tempfile::tempdir().unwrap();
+    let serving = Serving::over(home.path(), GonkDoor::open(items(7)));
+    let list = || {
+        let filter = json!({ "team": { "key": { "eq": "MYAPP" } } });
+        let list = json!({ "first": 50, "orderBy": "updatedAt", "filter": filter });
+        let reply = serving.call().graphql("T3Issues", list).send();
+        let nodes = &reply.body["data"]["issues"]["nodes"];
+        assert_eq!(nodes[0]["identifier"], "MYAPP-1", "{}", reply.body);
+    };
+    let bad = |n: usize| format!("urn:iki:ledger:my-app:item:bad\\u{{1b}}{n}");
+    let first: Vec<_> = (0..5).map(bad).collect();
+    list();
+    list();
+    serving.gonk.says(items(1));
+    list();
+    // Mended, and then broken again in the same way.
+    serving.gonk.says(items(0));
+    list();
+    serving.gonk.says(items(1));
+    list();
+    let one = format!(
+        "gonk cannot read an item of `my-app`, so T3 is not shown it: {}.",
+        bad(0)
+    );
+    let expected = [
+        format!(
+            "gonk cannot read some items of `my-app`, so T3 is not shown them: {} and 2 more.",
+            first.join(", ")
+        ),
+        one.clone(),
+        one,
+    ];
+    for line in expected {
+        let said = serving.later.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(said, line);
+    }
+    let more = serving.later.recv_timeout(Duration::from_millis(200));
+    assert!(more.is_err(), "{more:?}");
+}
+
+#[test]
+fn labels_t3_may_not_see_are_logged_once() {
+    let home = tempfile::tempdir().unwrap();
+    let time = "2026-01-01T00:00:00.000Z";
+    let item = |number: usize| {
+        let labels = if number == 1 { 251 } else { 0 };
+        json!({
+            "number": number, "iri": format!("urn:iki:ledger:my-app:item:01test{number}"),
+            "title": "An item", "body": "", "status": "open", "closed_reason": null,
+            "labels": (0..labels).map(|n| format!("l{n}")).collect::<Vec<_>>(), "author": null,
+            "claim": null, "created": time, "modified": time, "comments": [],
+        })
+    };
+    let list = json!({
+        "schema": 1, "ledger": "my-app", "total": 501, "offset": 0, "unreadable": [],
+        "items": (1..=500).map(item).collect::<Vec<_>>(),
+    });
+    let ledgers = json!({ "schema": 1, "ledgers": [{ "name": "my-app" }] });
+    let one = json!({ "schema": 1, "ledger": "my-app", "item": item(1) });
+    let answers = Answer::Each(vec![
+        ("urn:iki:ledger:ledgers", ledgers.to_string()),
+        ("urn:iki:ledger:my-app:items", list.to_string()),
+        ("urn:iki:ledger:my-app:item:1", one.to_string()),
+    ]);
+    let serving = Serving::over(home.path(), GonkDoor::open(answers));
+    for _ in 0..2 {
+        let team = json!({ "key": "MYAPP" });
+        let reply = serving.call().graphql("T3Team", team).send();
+        let labels = &reply.body["data"]["teams"]["nodes"][0]["labels"];
+        assert_eq!(labels["pageInfo"]["hasNextPage"], true, "{}", reply.body);
+    }
+    let said = |line: &str| {
+        let said = serving.later.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(said, line);
+    };
+    said(
+        "T3 is offered the labels of the 500 items of `my-app` that changed last, because the \
+         ledger has more items than that.",
+    );
+    // T3 asks for the labels twice in this query, once with no limit.
+    for _ in 0..2 {
+        let issue = json!({ "id": "MYAPP-1", "comments": 50 });
+        let reply = serving.call().graphql("T3Issue", issue).send();
+        let labels = &reply.body["data"]["issue"]["allLabels"]["nodes"];
+        assert_eq!(labels.as_array().unwrap().len(), 250, "{}", reply.body);
+    }
+    said("T3 reads at most 250 labels of MYAPP-1, which has 251.");
+    let more = serving.later.recv_timeout(Duration::from_millis(200));
+    assert!(more.is_err(), "{more:?}");
+}
+
+#[test]
+fn ledgers_t3_does_not_read_are_logged_once() {
+    let home = tempfile::tempdir().unwrap();
+    let names: Vec<_> = (0..252).map(|n| format!("l{n:03}")).collect();
+    let names: Vec<_> = names.iter().map(String::as_str).collect();
+    let serving = Serving::over(home.path(), GonkDoor::open(Answer::ledgers(&names)));
+    for _ in 0..2 {
+        let reply = serving.call().graphql("T3Viewer", json!({})).send();
+        let teams = &reply.body["data"]["teams"]["nodes"];
+        assert_eq!(teams.as_array().unwrap().len(), 250, "{}", reply.body);
+        // A question about one ledger is not about the others.
+        let one = "query T3Team{teams(first:250,filter:{key:{eq:\"L000\"}}){nodes{key}}}";
+        let reply = serving.call().query(one).send();
+        assert_eq!(reply.body["data"]["teams"]["nodes"][0]["key"], "L000");
+    }
+    let said = serving.later.recv_timeout(Duration::from_secs(5)).unwrap();
+    let line = "T3 reads at most 250 ledgers, so these are not shown: l250, l251.";
+    assert_eq!(said, line);
+    let more = serving.later.recv_timeout(Duration::from_millis(200));
+    assert!(more.is_err(), "{more:?}");
 }
 
 /// A machine with no open files left cannot read the key file or accept a connection. Neither says

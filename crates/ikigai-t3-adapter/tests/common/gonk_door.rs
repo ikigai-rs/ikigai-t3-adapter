@@ -1,5 +1,5 @@
-//! A QUIC door that stands in for gonk's: `ikigai-quic`'s own server, over a list of ledgers the
-//! test writes. The real gonk is in `tests/real_gonk.rs`.
+//! A QUIC door that stands in for gonk's: `ikigai-quic`'s own server, over the answers a test
+//! writes. The real gonk is in `tests/real_gonk.rs`.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -10,16 +10,19 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use ikigai_core::{
-    Body, Bytes, Capability, Endpoint, EndpointSpace, Error, Exact, Invocation, Kernel, ReprType,
-    Representation, Verb,
+    Bindings, Body, Bytes, Capability, Endpoint, EndpointSpace, Error, Grammar, Invocation, Iri,
+    Kernel, ReprType, Representation, Verb,
 };
 use ikigai_quic::{Admission, Drain, Identity, Session};
 use ikigai_t3_adapter::quic::CertificateFiles;
 
-/// What the door says when it is asked for its ledgers.
+/// What the door says to every read.
 #[derive(Clone)]
 pub enum Answer {
     Text(String),
+    /// One answer for each name, and "not found" for any other.
+    Each(Vec<(&'static str, String)>),
+    NotFound,
     Denied(String),
     /// Says nothing for this long, then lists no ledger.
     Silence(Duration),
@@ -42,6 +45,8 @@ pub struct GonkDoor {
     pub address: SocketAddr,
     pub answer: Arc<Mutex<Answer>>,
     pub asked: Arc<AtomicUsize>,
+    /// The last read: its name, then its arguments as `name=value` in order.
+    pub last: Arc<Mutex<Vec<String>>>,
     /// Connections opened.
     pub opened: Arc<AtomicUsize>,
     /// Bytes of an endless answer.
@@ -58,6 +63,7 @@ impl GonkDoor {
             address: "127.0.0.1:0".parse().unwrap(),
             answer: Arc::new(Mutex::new(answer)),
             asked: Arc::default(),
+            last: Arc::default(),
             opened: Arc::default(),
             sent: Arc::default(),
             server: ikigai_quic::generate(),
@@ -87,15 +93,15 @@ impl GonkDoor {
             }
         };
         self.address = socket.local_addr().unwrap();
-        let ledgers = Ledgers {
+        let everything = Everything {
             answer: Arc::clone(&self.answer),
             asked: Arc::clone(&self.asked),
+            last: Arc::clone(&self.last),
             sent: Arc::clone(&self.sent),
         };
         let opened = Arc::clone(&self.opened);
-        let kernel = Kernel::new(Arc::new(
-            EndpointSpace::new().bind(Exact::new("urn:iki:ledger:ledgers"), ledgers),
-        ));
+        let space = EndpointSpace::new().bind(EveryName, everything);
+        let kernel = Kernel::new(Arc::new(space));
         let drain = Drain::new();
         let (stop, server) = (drain.clone(), copy(&self.server));
         let admitted = [self.client.cert_pem.clone()];
@@ -199,14 +205,27 @@ impl Drop for NoCall {
     }
 }
 
-struct Ledgers {
+struct EveryName;
+
+impl Grammar for EveryName {
+    fn match_iri(&self, _: &Iri) -> Option<Bindings> {
+        Some(Bindings::new())
+    }
+
+    fn pattern(&self) -> String {
+        "urn:iki:ledger:".to_string()
+    }
+}
+
+struct Everything {
     answer: Arc<Mutex<Answer>>,
     asked: Arc<AtomicUsize>,
+    last: Arc<Mutex<Vec<String>>>,
     sent: Arc<AtomicU64>,
 }
 
 #[async_trait]
-impl Endpoint for Ledgers {
+impl Endpoint for Everything {
     async fn invoke(&self, _: &Invocation<'_>) -> Result<Representation, Error> {
         unreachable!("the door asks for a body")
     }
@@ -215,9 +234,24 @@ impl Endpoint for Ledgers {
         self.asked.fetch_add(1, Ordering::SeqCst);
         assert_eq!(call.request.verb, Verb::Source);
         assert_eq!(call.inline_str("as").unwrap(), "application/json");
+        let name = call.request.target.as_str();
+        let args = call.request.args.keys();
+        let mut said: Vec<String> = args
+            .map(|arg| format!("{arg}={}", call.inline_str(arg).unwrap()))
+            .collect();
+        said.sort();
+        said.insert(0, name.to_string());
+        *self.last.lock().unwrap() = said;
+        let nothing = || Error::NotFound(format!("nothing is named {name}"));
         let answer = self.answer.lock().unwrap().clone();
         let body = match answer {
             Answer::Text(text) => Body::from(text.into_bytes()),
+            Answer::Each(answers) => {
+                let mut answers = answers.into_iter();
+                let (_, text) = answers.find(|(n, _)| *n == name).ok_or_else(nothing)?;
+                Body::from(text.into_bytes())
+            }
+            Answer::NotFound => return Err(nothing()),
             Answer::Denied(why) => return Err(Error::Denied(why.into())),
             Answer::Silence(time) => {
                 std::thread::sleep(time);

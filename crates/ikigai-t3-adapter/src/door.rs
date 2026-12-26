@@ -10,6 +10,7 @@
 //! person must read to recover is not one of those.
 
 use std::convert::Infallible;
+use std::io::{self, ErrorKind, Write};
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -29,6 +30,8 @@ use tokio::sync::Semaphore;
 
 use crate::document;
 use crate::key::{day, KeyFile, Verdict};
+use crate::operations;
+use crate::reads::{too_large, MAX_REPLY};
 use crate::schema::{answer, AdapterSchema};
 use crate::text::log;
 
@@ -193,8 +196,10 @@ impl Desk {
                 if !answer.errors.is_empty() {
                     answer.data = async_graphql::Value::Null;
                 }
-                match serde_json::to_vec(&answer) {
-                    Ok(body) => json(StatusCode::OK, body),
+                let mut body = Written::default();
+                match serde_json::to_writer(&mut body, &answer) {
+                    Ok(()) => json(StatusCode::OK, body.0),
+                    Err(e) if e.is_io() => refuse(Refusal(StatusCode::OK, too_large())),
                     Err(_) => refuse(Refusal(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "The answer could not be written as JSON.".to_string(),
@@ -222,6 +227,7 @@ impl Desk {
                 )
             })?;
         let document = document::parse(&request.query, &request.variables)
+            .and_then(|document| operations::check(&document).map(|()| document))
             .map_err(|why| Refusal(StatusCode::OK, why))?;
         request.set_parsed_query(document);
         Ok(request)
@@ -365,6 +371,24 @@ fn refuse(Refusal(status, sentence): Refusal) -> Response<Full<Bytes>> {
             .insert(header::ALLOW, HeaderValue::from_static("POST"));
     }
     response
+}
+
+/// An answer as it is written, which fails at the byte that is too many.
+#[derive(Default)]
+struct Written(Vec<u8>);
+
+impl Write for Written {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.0.len() + bytes.len() > MAX_REPLY {
+            return Err(ErrorKind::FileTooLarge.into());
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// No answer ever carries an `Access-Control-*` header, so a browser's preflight fails.

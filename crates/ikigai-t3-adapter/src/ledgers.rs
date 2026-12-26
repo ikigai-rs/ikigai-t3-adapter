@@ -4,7 +4,8 @@ use std::collections::BTreeSet;
 use std::sync::{Mutex, PoisonError};
 
 use crate::codes::{CodeFile, LeftOut, Plan};
-use crate::gonk::{Gonk, GonkError, Inventory, Team};
+use crate::gonk::{Gonk, GonkError, Inventory, Items, Team};
+use crate::items::{Ask, Item, Page};
 use crate::text::log;
 
 /// gonk's list, read anew for every request, so a changed grant shows at the next one.
@@ -73,7 +74,7 @@ fn no_collision(plan: &Plan) -> Result<(), String> {
     }
 }
 
-impl<I: Inventory> Gonk for Ledgers<I> {
+impl<I: Inventory + Items> Gonk for Ledgers<I> {
     fn teams(&self) -> Result<Vec<Team>, GonkError> {
         let names = self.names()?;
         let plan = self.codes.settle(&names, |_| Ok(())).map_err(GonkError)?;
@@ -87,6 +88,16 @@ impl<I: Inventory> Gonk for Ledgers<I> {
     }
 }
 
+impl<I: Inventory + Items> Items for Ledgers<I> {
+    fn page(&self, ask: &Ask) -> Result<Page, GonkError> {
+        self.gonk.page(ask)
+    }
+
+    fn item(&self, ledger: &str, id: &str) -> Result<Option<Item>, GonkError> {
+        self.gonk.item(ledger, id)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -97,6 +108,16 @@ mod tests {
     impl Inventory for Fake {
         fn names(&self) -> Result<Vec<String>, GonkError> {
             self.0.lock().unwrap().clone()
+        }
+    }
+
+    impl Items for Fake {
+        fn page(&self, _: &Ask) -> Result<Page, GonkError> {
+            unreachable!("these tests list ledgers only")
+        }
+
+        fn item(&self, _: &str, _: &str) -> Result<Option<Item>, GonkError> {
+            unreachable!("these tests list ledgers only")
         }
     }
 
