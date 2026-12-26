@@ -256,7 +256,7 @@ fn past_250_ledgers_t3_gets_the_first_250_by_code() {
 #[test]
 fn a_gonk_that_cannot_answer_is_reported_in_its_own_words() {
     let mut gonk = FakeGonk::with(&[]);
-    gonk.teams = Err::<Vec<Team>, _>(GonkError("gonk is not running.".to_string()));
+    gonk.teams = Err::<Vec<Team>, _>(GonkError::new("gonk is not running.".to_string()));
     let reply = Adapter::start(gonk).call().send();
     assert_eq!(reply.status, 200);
     assert_eq!(reply.refusal(), "gonk is not running.");

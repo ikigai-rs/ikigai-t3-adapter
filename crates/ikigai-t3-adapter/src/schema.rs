@@ -48,7 +48,8 @@ pub struct Site {
 
 /// Answers one request. A sentence is in the answer once, however many fields it is the answer to.
 pub async fn answer(schema: &AdapterSchema, request: Request) -> Response {
-    let mut answer = schema.execute(request.data(Asked::now())).await;
+    let operation = request.operation_name.clone();
+    let mut answer = schema.execute(request.data(Asked::now(operation))).await;
     let mut said = HashSet::new();
     answer.errors.retain(|e| said.insert(e.message.clone()));
     answer
@@ -74,7 +75,7 @@ fn read_only<T>() -> Result<T> {
 }
 
 fn said(why: GonkError) -> Error {
-    Error::new(why.0)
+    Error::new(why.said)
 }
 
 /// The page size T3 asks for, if Linear would accept it.

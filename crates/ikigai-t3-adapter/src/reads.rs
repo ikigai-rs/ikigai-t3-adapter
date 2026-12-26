@@ -21,7 +21,7 @@ use tokio::time::Instant;
 use crate::gonk::{Gonk, GonkError, Team};
 use crate::items::{Ask, Item, Page, Sort};
 use crate::quic::MAX_ANSWER;
-use crate::text::{brief, log};
+use crate::text::{brief, cut, log};
 
 /// The most reads of gonk at once. Each holds a thread until it ends, even when nobody waits for it
 /// any more. `quic` counts its connections by the same number. gonk itself answers 16 at once on a
@@ -99,6 +99,8 @@ impl Reads {
 /// One request: what it has read, and what it has cost.
 pub struct Asked {
     began: Instant,
+    /// The name T3 gave its operation, for the log.
+    operation: Option<String>,
     reads: AtomicUsize,
     teams: OnceCell<Result<Arc<Vec<Team>>, GonkError>>,
     pages: Memo<Ask, Arc<Page>>,
@@ -118,9 +120,11 @@ pub struct Labels {
 }
 
 impl Asked {
-    pub fn now() -> Asked {
+    /// A request of the operation T3 named.
+    pub fn now(operation: Option<String>) -> Asked {
         Asked {
             began: Instant::now(),
+            operation,
             reads: AtomicUsize::new(0),
             teams: OnceCell::new(),
             pages: Memo::default(),
@@ -134,7 +138,7 @@ impl Asked {
     /// Every ledger T3 is shown, by its code.
     pub async fn teams(&self, reads: &Reads) -> Result<Arc<Vec<Team>>, GonkError> {
         let read = || async {
-            let mut teams = self.read(reads, |gonk| gonk.teams()).await?;
+            let mut teams = self.read(reads, None, |gonk| gonk.teams()).await?;
             teams.sort_by(|a, b| a.code.cmp(&b.code));
             Ok(Arc::new(teams))
         };
@@ -144,7 +148,8 @@ impl Asked {
     pub async fn page(&self, reads: &Reads, ask: Ask) -> Result<Arc<Page>, GonkError> {
         let read = |ask: Ask| async move {
             let ledger = ask.ledger.clone();
-            let page = self.read(reads, move |gonk| gonk.page(&ask)).await?;
+            let page = self.read(reads, Some(&ledger), move |gonk| gonk.page(&ask));
+            let page = page.await?;
             reads.say(About::Unreadable, &ledger, unreadable(&ledger, &page));
             Ok(Arc::new(page))
         };
@@ -159,7 +164,8 @@ impl Asked {
         id: String,
     ) -> Result<Option<Arc<Item>>, GonkError> {
         let read = |(ledger, id): (String, String)| async move {
-            let item = self.read(reads, move |gonk| gonk.item(&ledger, &id));
+            let of = ledger.clone();
+            let item = self.read(reads, Some(&of), move |gonk| gonk.item(&ledger, &id));
             Ok(item.await?.map(Arc::new))
         };
         self.items.get((ledger.to_string(), id), read).await
@@ -193,14 +199,34 @@ impl Asked {
         self.labels.get(ledger.to_string(), read).await
     }
 
-    /// The only way to gonk: counted, timed, and on a thread that may block.
+    /// The only way to gonk: counted, timed, and on a thread that may block. `ledger` is the one
+    /// read, and `None` the list of ledgers.
+    ///
+    /// A read gonk refused is not made again: one that ran past gonk's budget would cost it the
+    /// same. gonk's own words go to the log, and T3 is given the sentence.
     async fn read<T: Send + 'static>(
+        &self,
+        reads: &Reads,
+        ledger: Option<&str>,
+        read: impl FnOnce(&dyn Gonk) -> Result<T, GonkError> + Send + 'static,
+    ) -> Result<T, GonkError> {
+        let answer = self.read_once(reads, read).await;
+        if let Err(GonkError {
+            gonk: Some(words), ..
+        }) = &answer
+        {
+            log(&refused(self.operation.as_deref(), ledger, words));
+        }
+        answer
+    }
+
+    async fn read_once<T: Send + 'static>(
         &self,
         reads: &Reads,
         read: impl FnOnce(&dyn Gonk) -> Result<T, GonkError> + Send + 'static,
     ) -> Result<T, GonkError> {
         if self.reads.fetch_add(1, Ordering::Relaxed) >= MAX_READS_PER_REQUEST {
-            return Err(GonkError(format!(
+            return Err(GonkError::new(format!(
                 "This query needs more than {MAX_READS_PER_REQUEST} reads of gonk, the most this \
                  adapter makes for one."
             )));
@@ -217,8 +243,8 @@ impl Asked {
         };
         match tokio::time::timeout_at(self.began + reads.patience, reading).await {
             Ok(Ok(answer)) => answer,
-            Ok(Err(_)) => Err(GonkError("Reading from gonk failed.".to_string())),
-            Err(_) => Err(GonkError(format!(
+            Ok(Err(_)) => Err(GonkError::new("Reading from gonk failed.".to_string())),
+            Err(_) => Err(GonkError::new(format!(
                 "gonk did not answer within {} seconds. Try again in a moment.",
                 reads.patience.as_secs()
             ))),
@@ -238,6 +264,25 @@ pub fn too_large() -> String {
     format!(
         "The answer comes to more than {} KiB, the most this adapter sends.",
         MAX_REPLY / 1024
+    )
+}
+
+/// The most characters of gonk's own error that go into the log.
+const LOGGED: usize = 2000;
+
+/// The line that keeps gonk's own words for a read it refused.
+fn refused(operation: Option<&str>, ledger: Option<&str>, words: &str) -> String {
+    let operation = match operation {
+        Some(name) => format!("T3's `{}`", cut(name, 100)),
+        None => "A query of T3's".to_string(),
+    };
+    let of = match ledger {
+        Some(ledger) => format!("the ledger `{ledger}`"),
+        None => "the list of ledgers".to_string(),
+    };
+    format!(
+        "{operation} could not read {of}, because gonk said: {}",
+        cut(words, LOGGED)
     )
 }
 

@@ -5,6 +5,11 @@ that carries it.
 
 ## Unreleased
 
+- A read gonk refuses is told to T3 in a sentence a person can act on, chosen by the kind of the
+  refusal: over budget, such as a slow query, too busy, denied, not available, a connection lost, or
+  another reason. gonk's own words, such as "Narrow the query", are no longer shown in T3. They go to
+  the log, with T3's operation and the ledger, and to `check` and `code set`. A refused read is not
+  made again.
 - `serve` answers T3 Code `v0.1.17` on `127.0.0.1`. It checks the host name, refuses web pages,
   and needs the key.
 - It reads gonk over QUIC with a certificate enrolled by `ikigai-gonk client add`, and gives T3

@@ -174,6 +174,26 @@ T3 says this for three different things:
 
 If a new key is rejected too, it is one of the last two, and another key will not help.
 
+## If gonk refuses a read
+
+T3 shows one of these sentences, chosen by the kind of refusal gonk sent and never by its words.
+gonk's own words, which are written for whoever runs gonk, go to the log where `serve` runs, with T3's
+operation and the ledger. Nothing is asked again by itself: a read that ran past gonk's budget would
+cost gonk the same the second time.
+
+| gonk's refusal | What T3 shows |
+|---|---|
+| Over budget, such as a query that ran past its time | gonk took too long to list these items. It may be busy: try again in a moment, or choose a narrower filter. |
+| Retry after a time | gonk is too busy to list these items now. Try again in 3 seconds. |
+| Denied | gonk at 127.0.0.1:1062 does not let this adapter list these items, and where the grant can be seen. |
+| Unavailable | gonk could not be reached at 127.0.0.1:1062, the reason, and to check that gonk runs and was restarted after `ikigai-gonk client add`. |
+| The connection lost during the answer | The connection to gonk at 127.0.0.1:1062 was lost before gonk could list these items. Try again in a moment. |
+| Any other | gonk at 127.0.0.1:1062 could not list these items. The log where `ikigai-t3-adapter serve` runs has gonk's reason. |
+
+For the list of ledgers the sentences say "list its ledgers", and for one issue "read this issue",
+without the narrower filter. A gonk that does not answer at all is said as before.
+[ACCESSIBILITY.md](ACCESSIBILITY.md) lists every sentence this program says.
+
 ## Commands
 
 | Command | What it does |

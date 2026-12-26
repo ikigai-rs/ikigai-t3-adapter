@@ -843,7 +843,7 @@ fn what_t3_is_not_shown_is_not_found_in_the_same_words() {
 fn a_read_that_failed_is_an_error_and_never_an_empty_list() {
     let mut gonk = FakeGonk::holding(vec![item(12, "An item")]);
     let sentence = "gonk is not running.".to_string();
-    gonk.fails = Some(GonkError(sentence.clone()));
+    gonk.fails = Some(GonkError::new(sentence.clone()));
     let adapter = Adapter::start(gonk);
     for (operation, variables) in [
         ("T3Issues", listing(json!({}))),

@@ -871,3 +871,151 @@ fn running_out_of_open_files_is_said_once_and_never_blamed_on_the_key() {
     assert!(failed[0].ends_with(". This is said once, until a minute passes without it."));
     drop(silent);
 }
+
+type Refused = (&'static str, fn() -> ikigai_core::Error, String, String);
+
+/// A read gonk refuses reaches T3 as one sentence a person can act on, chosen by the kind of the
+/// refusal and never by its words. gonk's own words are in the log, with the operation and the
+/// ledger, and the read is not made again.
+#[test]
+fn a_read_gonk_refuses_is_said_in_words_a_person_can_act_on() {
+    use ikigai_core::Error;
+    let home = tempfile::tempdir().unwrap();
+    let serving = Serving::over(home.path(), GonkDoor::open(items(0)));
+    let address = serving.gonk.address;
+    let Answer::Each(answers) = items(0) else {
+        unreachable!()
+    };
+    let over_budget = || Error::OverBudget {
+        detail: "Narrow the query \u{2014} fewer joins, a bound subject, a LIMIT \u{2014} or ask \
+                 the host for a larger budget. This SPARQL query ran past its time budget of \
+                 5000 ms and was stopped\u{1b}[2J"
+            .into(),
+    };
+    let denied = || Error::Denied("no grant reads `my-app`".into());
+    let unavailable = || Error::Unavailable("the store is closed".into());
+    let gave_up = || Error::GaveUp {
+        attempts: 3,
+        elapsed: Duration::from_secs(2),
+        detail: "unavailable: the store is closed".into(),
+    };
+    let later = || Error::RetryAfter {
+        delay: Some(Duration::from_millis(2500)),
+        detail: "rate-limited".into(),
+    };
+    let other = || Error::Endpoint("the index is being rebuilt".into());
+    let list = "urn:iki:ledger:my-app:items";
+    let ledgers = "urn:iki:ledger:ledgers";
+    let grants = "On gonk's machine, `ikigai-gonk client list` names the grant of this \
+                  certificate, and `gonk/grants.json` in gonk's config home has the ledgers of \
+                  each grant.";
+    let restarted = "Check that it is running there, and that it was restarted after \
+                     `ikigai-gonk client add`.";
+    // The read refused, how, the sentence T3 is given and the line in the log.
+    let cases: [Refused; 7] = [
+        (
+            list,
+            over_budget,
+            "gonk took too long to list these items. It may be busy: try again in a moment, or \
+             choose a narrower filter."
+                .to_string(),
+            "T3's `T3Issues` could not read the ledger `my-app`, because gonk said: over budget: \
+             Narrow the query \u{2014} fewer joins, a bound subject, a LIMIT \u{2014} or ask the \
+             host for a larger budget. This SPARQL query ran past its time budget of 5000 ms and \
+             was stopped\\u{1b}[2J"
+                .to_string(),
+        ),
+        (
+            ledgers,
+            over_budget,
+            "gonk took too long to list its ledgers. It may be busy: try again in a moment."
+                .to_string(),
+            "T3's `T3Issues` could not read the list of ledgers, because gonk said: over budget: \
+             Narrow the query \u{2014} fewer joins, a bound subject, a LIMIT \u{2014} or ask the \
+             host for a larger budget. This SPARQL query ran past its time budget of 5000 ms and \
+             was stopped\\u{1b}[2J"
+                .to_string(),
+        ),
+        (
+            list,
+            denied,
+            format!("gonk at {address} does not let this adapter list these items. {grants}"),
+            "T3's `T3Issues` could not read the ledger `my-app`, because gonk said: denied: no \
+             grant reads `my-app`"
+                .to_string(),
+        ),
+        (
+            list,
+            unavailable,
+            format!("gonk could not be reached at {address}: unavailable: the store is closed. {restarted}"),
+            "T3's `T3Issues` could not read the ledger `my-app`, because gonk said: \
+             unavailable: the store is closed"
+                .to_string(),
+        ),
+        (
+            list,
+            gave_up,
+            format!(
+                "gonk could not be reached at {address}: gave up after 3 attempts over 2000 ms: \
+                 unavailable: the store is closed. {restarted}"
+            ),
+            "T3's `T3Issues` could not read the ledger `my-app`, because gonk said: gave up \
+             after 3 attempts over 2000 ms: unavailable: the store is closed"
+                .to_string(),
+        ),
+        (
+            list,
+            later,
+            "gonk is too busy to list these items now. Try again in 3 seconds.".to_string(),
+            "T3's `T3Issues` could not read the ledger `my-app`, because gonk said: retry after \
+             2500 ms: rate-limited"
+                .to_string(),
+        ),
+        (
+            list,
+            other,
+            format!(
+                "gonk at {address} could not list these items. The log where \
+                 `ikigai-t3-adapter serve` runs has gonk's reason."
+            ),
+            "T3's `T3Issues` could not read the ledger `my-app`, because gonk said: endpoint \
+             error: the index is being rebuilt"
+                .to_string(),
+        ),
+    ];
+    let filter = json!({ "team": { "key": { "eq": "MYAPP" } }, "state": { "type": { "in": ["completed", "canceled", "duplicate"] } } });
+    let ask = json!({ "first": 50, "orderBy": "updatedAt", "filter": filter });
+    for (refused, error, sentence, line) in cases {
+        serving
+            .gonk
+            .says(Answer::Refuses(refused, error, answers.clone()));
+        let asked = serving.gonk.asked();
+        let reply = serving.call().graphql("T3Issues", ask.clone()).send();
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.refusal(), sentence, "{}", reply.body);
+        let said = serving.later.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(said, line);
+        // Not read again: a query that ran out of time would cost gonk the same.
+        let reads = if refused == ledgers { 1 } else { 2 };
+        assert_eq!(serving.gonk.asked() - asked, reads);
+    }
+    // A request may name its one operation only in the document, and the log still names it.
+    serving
+        .gonk
+        .says(Answer::Refuses(list, denied, answers.clone()));
+    let query = common::operations::Operations::pinned().document("T3Issues");
+    let unnamed = json!({ "query": query, "variables": ask }).to_string();
+    let reply = serving.call().body(unnamed).send();
+    assert!(
+        reply.refusal().contains(" does not let this adapter "),
+        "{}",
+        reply.body
+    );
+    let said = serving.later.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(
+        said.starts_with("T3's `T3Issues` could not read the ledger `my-app`, "),
+        "{said}"
+    );
+    let more = serving.later.recv_timeout(Duration::from_millis(200));
+    assert!(more.is_err(), "{more:?}");
+}

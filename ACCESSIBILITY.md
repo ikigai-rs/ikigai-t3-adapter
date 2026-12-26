@@ -65,10 +65,15 @@ What T3 Code receives, and shows as the detail of a failure, one sentence each:
 | An answer that would be too large | The answer comes to more than 4096 KiB, the most this adapter sends. | `tests/items.rs`, exact |
 | A page size out of range | `first` must be from 1 to 250. | `tests/operations.rs`, exact |
 | gonk did not answer | gonk did not answer at 127.0.0.1:1062. Check that it is running there, then try again. | `tests/quic.rs`, exact |
-| gonk could not be reached | gonk could not be reached at 127.0.0.1:1062, the reason, and: Check that it is running there, and that it was restarted after `ikigai-gonk client add`. | `tests/quic.rs`, exact except the reason |
-| gonk refused this program | gonk at 127.0.0.1:1062 refused this adapter, gonk's reason, and: On gonk's machine, `ikigai-gonk client list` names the grant of this certificate, and `gonk/grants.json` in gonk's config home has the ledgers of each grant. | `tests/quic.rs`, exact except the reason |
+| gonk could not be reached, or was not available to a read | gonk could not be reached at 127.0.0.1:1062, the reason, and: Check that it is running there, and that it was restarted after `ikigai-gonk client add`. | `tests/quic.rs`, exact except the reason; `tests/program.rs`, exact |
+| gonk refused this program's connection | gonk at 127.0.0.1:1062 refused this adapter, the reason, and: On gonk's machine, `ikigai-gonk client list` names the grant of this certificate, and `gonk/grants.json` in gonk's config home has the ledgers of each grant. | none |
+| gonk ran past its budget for a read | gonk took too long to list these items. It may be busy: try again in a moment, or choose a narrower filter. For the ledgers or one issue, "list its ledgers" or "read this issue", without the filter. | `tests/program.rs`, exact |
+| gonk asked to be asked later | gonk is too busy to list these items now. Try again in 3 seconds. | `tests/program.rs`, exact |
+| gonk denied a read | gonk at 127.0.0.1:1062 does not let this adapter list these items. On gonk's machine, `ikigai-gonk client list` names the grant of this certificate, and `gonk/grants.json` in gonk's config home has the ledgers of each grant. | `tests/program.rs` and `tests/quic.rs`, exact |
+| The connection was lost during an answer | The connection to gonk at 127.0.0.1:1062 was lost before gonk could list these items. Try again in a moment. | `tests/quic.rs`, exact |
+| gonk refused a read for a reason this program does not know | gonk at 127.0.0.1:1062 could not list these items. The log where `ikigai-t3-adapter serve` runs has gonk's reason. | `tests/program.rs`, exact |
 | gonk has another certificate | What answers at 127.0.0.1:1062 is not the gonk this adapter knows: its certificate is not the one in /home/robin/.config/ikigai/t3-adapter/gonk/server.crt. If gonk got a new certificate, copy its `server.crt` there again. | `tests/quic.rs`, exact |
-| gonk answered with another error | gonk at 127.0.0.1:1062 answered with an error, and gonk's reason | none |
+| A ledger or item name gonk cannot be asked for | gonk at 127.0.0.1:1062 answered with an error, and the reason | none |
 | An answer from gonk that is too large | gonk's answer is larger than 2048 KiB, the most this adapter reads. | `tests/quic.rs`, exact |
 | An answer from gonk that this version cannot read | gonk's list of the items in `my-app` cannot be read: it is in format 2. This version of ikigai-t3-adapter may be too old for that gonk. | `tests/quic.rs`, exact except the reason |
 | gonk is too slow for all who ask | gonk did not answer within 15 seconds. Try again in a moment. | `tests/operations.rs`, exact |
@@ -84,14 +89,16 @@ What the terminal shows, all of it on standard error except the key, `--help` an
 | The start and `check`: which gonk and which certificate | gonk is at 127.0.0.1:1062. The certificate is /home/robin/.config/ikigai/t3-adapter/gonk/client.crt, with the fingerprint, and its 64 hexadecimal digits | `tests/program.rs`, exact |
 | The start and `check`: a ledger that is shown, or that there is none | T3 shows the ledger `my-app` as MYAPP. | `tests/program.rs`, exact |
 | The start and `check`, with no codes file | There is no codes file /home/robin/.config/ikigai/t3-adapter/codes.toml, so every ledger gets a new code. If T3 has shown your ledgers before, stop this program and bring the file back first. | `tests/program.rs`, exact |
-| The start without gonk | A sentence about gonk from the table above, and: T3's next query tries again. | `tests/program.rs`, in part |
+| The start without gonk | A sentence about gonk from the table above, gonk's own words after "gonk said:" if it gave any, and: T3's next query tries again. | `tests/program.rs`, in part |
+| A read gonk refused, while it runs | T3's `T3Issues` could not read the ledger `my-app`, because gonk said: and gonk's own words, or "the list of ledgers" for that read | `tests/program.rs`, exact |
 | A ledger whose name makes no code | `2026` is not shown: its name makes no code, because a code starts with a letter. Give it one with `ikigai-t3-adapter code set 2026 <CODE>`. | `src/codes.rs` and `tests/program.rs`, exact |
 | Ledgers whose names make the same code | `my-app` and `my_app` are not shown: their names make the same code, MYAPP. Give one of them another with `ikigai-t3-adapter code set my-app <CODE>`. | `src/codes.rs` and `tests/program.rs`, exact |
 | A ledger whose code belongs to another | `myapp` is not shown: its name makes the code MYAPP, which belongs to `my-app`. Give it another with `ikigai-t3-adapter code set myapp <CODE>`. | `src/codes.rs`, exact |
 | A ledger name this version does not know | gonk lists a ledger named `x;y`, which is not shown: this version of ikigai-t3-adapter does not know such a name. | `tests/program.rs`, exact |
 | `code set`: done, or done before | T3 shows the ledger `my_app` as APP from its next query on. | `tests/program.rs`, exact |
 | `code set`: refused | `my-app` has the code MYAPP, and a code is never changed: an issue key such as MYAPP-12 may be written down somewhere. | `src/codes.rs` and `tests/program.rs`, exact |
-| `code set`: gonk could not be asked | A sentence about gonk from the table above, and: No code was set, because one is given only to a ledger gonk lists. | none |
+| `code set`: gonk could not be asked | A sentence about gonk from the table above, gonk's own words after "gonk said:" if it gave any, and: No code was set, because one is given only to a ledger gonk lists. | none |
+| `check`: gonk could not be asked | A sentence about gonk from the table above, and gonk's own words after "gonk said:" if it gave any | `tests/quic.rs`, in part |
 | A codes file that cannot be used | The codes file, its path, "cannot be used", the reason, and: It was left as it is. Correct it or bring back a copy. Without it, a ledger may get another code than the one in T3's issue keys. | `tests/program.rs`, exact |
 | A codes file that is a link to nothing | The codes file, its path, "is a link to a file that is not there", and: Nothing was written. Bring that file back, or remove the link to start without any codes. | `src/codes.rs`, exact |
 | A new ledger whose code could not be written | `new` is not shown, because a new code must be written down first. The path, "could not be written", and the system's reason | `src/codes.rs` and `tests/program.rs`, exact |
@@ -192,6 +199,9 @@ read.
   for a gonk with a new certificate. What to do after a refusal names what shows a grant's ledgers.
 - 2026-12-26: sentences for issue lists, issues, comments, labels, filters, search and paging, and for
   operations T3 does not send. The sentence that items cannot be shown yet is gone.
+- 2026-12-26: a read gonk refuses is said by its kind: over budget, too busy, denied, not available,
+  a connection lost, or another reason. gonk's own words are no longer shown in T3, and go to the log
+  with the operation and the ledger.
 
 ## References
 

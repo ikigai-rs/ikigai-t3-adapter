@@ -41,7 +41,7 @@ fn names(names: &[&str]) -> Result<Vec<String>, GonkError> {
 }
 
 fn refusal(gonk: &QuicGonk) -> String {
-    gonk.names().unwrap_err().0
+    gonk.names().unwrap_err().said
 }
 
 #[test]
@@ -194,17 +194,27 @@ fn what_gonk_returns_is_bounded_and_made_plain() {
         assert!(refused.ends_with(too_old), "{refused}");
     }
 
+    // gonk's own words are for the log, and T3 is told what a person can do.
     let why = format!("not\u{1b}[2J\nyours{}", "!".repeat(5_000));
-    scene.door.says(Answer::Denied(why));
-    let refused = refusal(&scene.gonk);
-    let start = format!("gonk at {} refused this adapter: ", scene.door.address);
-    assert!(refused.starts_with(&start), "{refused}");
-    assert!(refused.contains("not\\u{1b}[2J\\nyours!!!"), "{refused}");
-    let end = "!…. On gonk's machine, `ikigai-gonk client list` names the grant of this \
-               certificate, and `gonk/grants.json` in gonk's config home has the ledgers of each \
-               grant.";
-    assert!(refused.ends_with(end), "{refused}");
-    assert!(refused.len() < 600);
+    scene.door.says(Answer::Denied(why.clone()));
+    let refused = scene.gonk.names().unwrap_err();
+    let said = format!(
+        "gonk at {} does not let this adapter list its ledgers. On gonk's machine, `ikigai-gonk \
+         client list` names the grant of this certificate, and `gonk/grants.json` in gonk's \
+         config home has the ledgers of each grant.",
+        scene.door.address
+    );
+    assert_eq!(refused.said, said);
+    assert_eq!(refused.gonk, Some(format!("denied: {why}")));
+    // At a terminal, where nobody else would have them, gonk's words follow, made plain and short.
+    let in_full = refused.in_full();
+    assert!(
+        in_full.starts_with(&format!(
+            "{said} gonk said: denied: not\\u{{1b}}[2J\\nyours!!!"
+        )),
+        "{in_full}"
+    );
+    assert!(in_full.ends_with("!….") && in_full.len() < 800, "{in_full}");
 }
 
 #[test]
@@ -389,7 +399,7 @@ fn a_page_that_is_not_what_was_asked_for_is_refused() {
     let scene = scene(Answer::NotFound);
     let refused = |document: &Value| {
         scene.door.says(Answer::Text(document.to_string()));
-        scene.gonk.page(&ask()).unwrap_err().0
+        scene.gonk.page(&ask()).unwrap_err().said
     };
     let because = |why: &str| {
         format!(
@@ -398,7 +408,7 @@ fn a_page_that_is_not_what_was_asked_for_is_refused() {
         )
     };
     assert_eq!(
-        scene.gonk.page(&ask()).unwrap_err().0,
+        scene.gonk.page(&ask()).unwrap_err().said,
         because("gonk has none")
     );
     let with = |change: fn(&mut Value)| {
@@ -475,7 +485,7 @@ fn an_item_is_there_or_not_or_could_not_be_read() {
     );
     assert_eq!(scene.gonk.item("my-app", "13"), Ok(None));
 
-    let refused = || scene.gonk.item("my-app", "12").unwrap_err().0;
+    let refused = || scene.gonk.item("my-app", "12").unwrap_err().said;
     let because = |why: &str| {
         format!(
             "gonk's item in `my-app` cannot be read: {why}. This version of ikigai-t3-adapter may \
@@ -493,13 +503,13 @@ fn an_item_is_there_or_not_or_could_not_be_read() {
 
     // Refused and gone are not "no such item".
     scene.door.says(Answer::Denied("no".to_string()));
-    assert!(refused().contains(" refused this adapter: "));
+    assert!(refused().contains(" does not let this adapter read this issue. "));
     scene.door.says(Answer::Text(" ".repeat(MAX_ANSWER + 1)));
     assert_eq!(refused(), TOO_LARGE);
     let address = scene.door.address;
     let mut scene = scene;
     scene.door.stop();
-    let down = scene.gonk.item("my-app", "12").unwrap_err().0;
+    let down = scene.gonk.item("my-app", "12").unwrap_err().said;
     assert!(down.contains(&address.to_string()), "{down}");
 }
 
@@ -508,9 +518,30 @@ fn items_are_held_to_the_same_limit_as_ledgers() {
     let limit = Duration::from_millis(500);
     let scene = scene_within(Answer::Silence(Duration::from_secs(3)), limit);
     let asked = Instant::now();
-    let silent = scene.gonk.page(&ask()).unwrap_err().0;
+    let silent = scene.gonk.page(&ask()).unwrap_err().said;
     assert!(silent.starts_with("gonk did not answer at "), "{silent}");
-    let silent = scene.gonk.item("my-app", "12").unwrap_err().0;
+    let silent = scene.gonk.item("my-app", "12").unwrap_err().said;
     assert!(silent.starts_with("gonk did not answer at "), "{silent}");
     assert!(asked.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn a_connection_lost_during_an_answer_is_said_in_words() {
+    let mut scene = scene(Answer::Endless(1024, Duration::from_millis(20)));
+    let gonk = scene.gonk.clone();
+    let reading = std::thread::spawn(move || gonk.page(&ask()).unwrap_err());
+    while scene.door.sent.load(Ordering::SeqCst) == 0 {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    scene.door.stop();
+    let lost = reading.join().unwrap();
+    assert_eq!(
+        lost.said,
+        format!(
+            "The connection to gonk at {} was lost before gonk could list these items. Try again \
+             in a moment.",
+            scene.door.address
+        )
+    );
+    assert!(lost.gonk.is_some(), "{lost:?}");
 }

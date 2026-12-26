@@ -1,6 +1,7 @@
 //! What the adapter reads from gonk, as traits, so the door and the schema are tested without one.
 
 use crate::items::{Ask, Item, Page};
+use crate::text::brief;
 
 /// A ledger the adapter may read, with the short code T3 shows for it. T3 calls this a team.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -11,9 +12,38 @@ pub struct Team {
     pub code: String,
 }
 
-/// Why gonk could not answer: one sentence for a person. T3 shows it in its panel.
+/// Why gonk could not answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GonkError(pub String);
+pub struct GonkError {
+    /// One sentence for a person. T3 shows it in its panel.
+    pub said: String,
+    /// gonk's own error, as it displayed, when the sentence stands for one. It is written to the
+    /// log and never shown in T3, where it would ask a person for what they cannot do.
+    pub gonk: Option<String>,
+}
+
+impl GonkError {
+    /// A sentence of this adapter's own, with no error of gonk's behind it.
+    pub fn new(said: impl Into<String>) -> GonkError {
+        GonkError {
+            said: said.into(),
+            gonk: None,
+        }
+    }
+
+    /// The sentence, and gonk's own words after it, for a person at a terminal: `check`, `code
+    /// set` and the start of `serve`, where nobody else would have them.
+    pub fn in_full(&self) -> String {
+        match &self.gonk {
+            None => self.said.clone(),
+            Some(words) => format!(
+                "{} gonk said: {}.",
+                self.said,
+                brief(words.trim_end_matches('.'))
+            ),
+        }
+    }
+}
 
 /// The reads the adapter makes. A call may block; the schema makes it off the async workers, a few
 /// at a time, and stops waiting for one that takes too long.
