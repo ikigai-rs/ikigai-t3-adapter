@@ -71,7 +71,7 @@ pub fn item(number: u64, title: &str) -> Item {
         status: Status::Open,
         closed_reason: None,
         labels: Vec::new(),
-        author: Some("chris".to_string()),
+        author: Some("robin".to_string()),
         claim: None,
         created: time.to_string(),
         modified: time.to_string(),

@@ -91,27 +91,37 @@ the next query after it is back is answered.
 | State Open or Claimed | An open item, without or with a claim |
 | State Done or Duplicate | An item closed as `done` or `duplicate` |
 | State Closed without work | An item closed for any other reason, or for none |
-| Labels, comments, author | The same |
+| Labels, comments | The same |
+| Author | The name it was filed under, or the certificate it was filed with |
 
 "Assigned to me" is what `t3-adapter.viewer` has claimed, so set that to the name you claim items
 with. gonk does not say when an item was closed, so T3 is given no such date.
+
+**Some authors are not names.** What was filed over QUIC with a certificate, and with no author named,
+shows as `urn:iki:host:gonk:client:` and the 64 characters of that certificate's fingerprint. The
+item gonk sends has no other name for it.
 
 **Text is shown as it was written.** The program sends an item's body and comments to T3 unchanged,
 and T3 shows them as Markdown. T3 v0.1.17 removes unsafe HTML and links such as `javascript:`. It
 may load pictures a body names, from wherever they are.
 
 **Lists come in pages.** T3 asks for 50 at a time, and gonk is asked again for each page. An item that
-changes between two pages can move, so it may show twice or not at all until the list is loaded again.
-A page that cannot be continued says so.
+changes between two pages can move, so one may be missing until the list is loaded again. A page that
+cannot be continued says so.
 
-**Comments start with the oldest**, 50 at a time. T3's button for more of them says "Load older
-comments", and here it brings newer ones. T3 puts them in order of time.
+**Comments start with the newest 50**, shown in order of time. T3's "Load older comments" brings the 50
+before those. T3's tool that lets an agent read an issue reads the newest 50 only.
 
 **A search** finds items with that text in the title or body. Searching for `12`, `#12` or `MYAPP-12`
-also finds item 12, and puts it first.
+also finds item 12, if the other filters allow it, and puts it on the first page. T3 sorts what it is
+given by date, so it need not be at the top.
 
 **The labels T3 offers** are those on the 500 items that changed last, because gonk has no list of
-labels. In a larger ledger T3 says that there are more. Filtering by a label finds every item with it.
+labels. In a larger ledger T3 says that there are more.
+
+**T3's pickers offer less than gonk has.** gonk has no list of people, so T3's assignee picker is empty.
+You can choose "Assigned to me" and no one else. A label T3 was not offered cannot be picked either.
+A label that can be picked finds every item with it, however old.
 
 **What gonk cannot be asked is refused, not ignored.** gonk's lists cannot be filtered by author or by
 who was mentioned, so T3 shows a sentence that says so instead of a list that is not what you asked
@@ -188,7 +198,7 @@ with `--config-home`):
 | `t3-adapter.gonk` | `"127.0.0.1:1062"` | The address and port of gonk's QUIC door. An IP address, not a host name. |
 | `t3-adapter.cert-dir` | `"t3-adapter/gonk"` | The folder `ikigai-gonk client add` made: `client.crt`, `client.key` and `server.crt`. |
 | `t3-adapter.server-cert` | `server.crt` in that folder | gonk's certificate, if it is somewhere else. |
-| `t3-adapter.gonk-page` | `"http://localhost:1062"`, or the address and port of `t3-adapter.gonk` | Where gonk's own pages are, for the links T3 opens. |
+| `t3-adapter.gonk-page` | `"http://localhost:1062"`, or the address and port of `t3-adapter.gonk` | Where gonk's own pages are, for the links T3 opens. A program from before this setting does not start with it. |
 
 A path starts from the config home, unless it is absolute or starts with `~/`.
 

@@ -771,11 +771,36 @@ fn labels_t3_may_not_see_are_logged_once() {
         "T3 is offered the labels of the 500 items of `my-app` that changed last, because the \
          ledger has more items than that.",
     );
-    let cut = "query T3Issue{issue(id:\"MYAPP-1\"){labels(first:250){pageInfo{hasNextPage}}}}";
-    let reply = serving.call().query(cut).send();
-    let page = &reply.body["data"]["issue"]["labels"]["pageInfo"];
-    assert_eq!(page["hasNextPage"], true, "{}", reply.body);
+    // T3 asks for the labels twice in this query, once with no limit.
+    for _ in 0..2 {
+        let issue = json!({ "id": "MYAPP-1", "comments": 50 });
+        let reply = serving.call().graphql("T3Issue", issue).send();
+        let labels = &reply.body["data"]["issue"]["allLabels"]["nodes"];
+        assert_eq!(labels.as_array().unwrap().len(), 250, "{}", reply.body);
+    }
     said("T3 reads at most 250 labels of MYAPP-1, which has 251.");
+    let more = serving.later.recv_timeout(Duration::from_millis(200));
+    assert!(more.is_err(), "{more:?}");
+}
+
+#[test]
+fn ledgers_t3_does_not_read_are_logged_once() {
+    let home = tempfile::tempdir().unwrap();
+    let names: Vec<_> = (0..252).map(|n| format!("l{n:03}")).collect();
+    let names: Vec<_> = names.iter().map(String::as_str).collect();
+    let serving = Serving::over(home.path(), GonkDoor::open(Answer::ledgers(&names)));
+    for _ in 0..2 {
+        let reply = serving.call().graphql("T3Viewer", json!({})).send();
+        let teams = &reply.body["data"]["teams"]["nodes"];
+        assert_eq!(teams.as_array().unwrap().len(), 250, "{}", reply.body);
+        // A question about one ledger is not about the others.
+        let one = "query T3Team{teams(first:250,filter:{key:{eq:\"L000\"}}){nodes{key}}}";
+        let reply = serving.call().query(one).send();
+        assert_eq!(reply.body["data"]["teams"]["nodes"][0]["key"], "L000");
+    }
+    let said = serving.later.recv_timeout(Duration::from_secs(5)).unwrap();
+    let line = "T3 reads at most 250 ledgers, so these are not shown: l250, l251.";
+    assert_eq!(said, line);
     let more = serving.later.recv_timeout(Duration::from_millis(200));
     assert!(more.is_err(), "{more:?}");
 }

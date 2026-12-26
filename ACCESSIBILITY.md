@@ -109,7 +109,7 @@ What the terminal shows, all of it on standard error except the key, `--help` an
 | Items gonk itself cannot read | gonk cannot read an item of `my-app`, so T3 is not shown it: and the item's name in gonk | `tests/program.rs`, exact |
 | Labels that may be missing from T3's list | T3 is offered the labels of the 500 items of `my-app` that changed last, because the ledger has more items than that. | `tests/program.rs`, exact |
 | Labels of one item left out because T3 reads 250 at most | T3 reads at most 250 labels of MYAPP-1, which has 251. | `tests/program.rs`, exact |
-| Ledgers left out because T3 reads 250 at most | T3 reads at most 250 ledgers, so these are not shown: a, b. | none |
+| Ledgers left out because T3 reads 250 at most | T3 reads at most 250 ledgers, so these are not shown: a, b. | `tests/program.rs`, exact |
 
 ### Not ours to fix, still ours to report
 
@@ -149,8 +149,9 @@ No conformance claim. The output has been tested for its words, and not with ass
 
 - A sentence for a missing or wrong key, or for a caller taken for a web page, is replaced by T3's
   "Linear rejected the API key". The README says what that can mean and what to do.
-- T3's button for more comments says "Load older comments". gonk's comments start with the oldest, so
-  here it brings newer ones. The words are T3's, and the README says what the button does.
+- An author can be `urn:iki:host:gonk:client:` and 64 characters, for what was filed with a certificate
+  and no author's name. A screen reader spells that out for each such item and comment. The
+  item gonk sends has no other name for it.
 - An item's state is a word as well as a color in T3. The five words are this program's, and T3 chooses
   how to show them.
 - The certificate's fingerprint is 64 characters, which a screen reader spells out. It is the last

@@ -37,7 +37,10 @@ pub const MAX_READS_PER_REQUEST: usize = 3;
 /// time gives its own reason, and much shorter than the 300 seconds T3 waits.
 pub const PATIENCE: Duration = Duration::from_secs(15);
 
-/// The most text one answer comes to. The largest item gonk can answer with fits twice.
+/// The most bytes one answer is. The largest item gonk can answer with fits twice.
+///
+/// It is held to twice: [`Asked::charge`] counts the text while the answer is made, so that little is
+/// made in vain, and the door counts the bytes it writes, because JSON writes some letters as six.
 pub const MAX_REPLY: usize = 2 * MAX_ANSWER;
 
 /// What a field costs beyond its own text: its name and its place in memory.
@@ -51,14 +54,20 @@ pub struct Reads {
     pub gonk: Arc<dyn Gonk>,
     places: Arc<Semaphore>,
     patience: Duration,
-    /// What was last said about each ledger, so that it is not said again at every request.
+    /// What was last said about each ledger or item, so that it is not said again at every request.
     said: Mutex<HashMap<(About, String), String>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum About {
+pub enum About {
+    /// Items gonk cannot read.
     Unreadable,
+    /// The labels of a ledger.
     Labels,
+    /// The labels of one item.
+    ItemLabels,
+    /// The ledgers T3 is given.
+    Ledgers,
 }
 
 impl Reads {
@@ -71,10 +80,10 @@ impl Reads {
         }
     }
 
-    /// Logs `line` unless it was the last one about this ledger. `None` is that there is nothing to
+    /// Logs `line` unless it was the last one about this `name`. `None` is that there is nothing to
     /// say any more.
-    fn say(&self, about: About, ledger: &str, line: Option<String>) {
-        let key = (about, ledger.to_string());
+    pub fn say(&self, about: About, name: &str, line: Option<String>) {
+        let key = (about, name.to_string());
         let mut said = self.said.lock().unwrap_or_else(PoisonError::into_inner);
         match line {
             None => drop(said.remove(&key)),
@@ -216,16 +225,20 @@ impl Asked {
         }
     }
 
-    /// Counts `length` bytes of the answer, and refuses the one that is too many.
+    /// Counts `length` bytes of the answer before it is JSON, and refuses the one that is too many.
     pub fn charge(&self, length: usize) -> Result<(), String> {
         if self.reply.fetch_add(length, Ordering::Relaxed) + length > MAX_REPLY {
-            return Err(format!(
-                "The answer comes to more than {} KiB, the most this adapter sends.",
-                MAX_REPLY / 1024
-            ));
+            return Err(too_large());
         }
         Ok(())
     }
+}
+
+pub fn too_large() -> String {
+    format!(
+        "The answer comes to more than {} KiB, the most this adapter sends.",
+        MAX_REPLY / 1024
+    )
 }
 
 /// Items gonk cannot read hide nothing else: the rest is shown, and the log names them.

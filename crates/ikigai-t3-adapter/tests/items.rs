@@ -509,8 +509,8 @@ fn a_cursor_is_good_for_its_own_list_only() {
     assert_eq!(adapter.gonk.pages(), []);
 }
 
-/// What the README says a person sees: an item that moves can be shown twice, or not at all until
-/// the list is loaded again. Nothing fails.
+/// What the README says of an item that changes: it moves, so one place is there twice and another
+/// is missed until the list is loaded again. T3 shows the first of the two only. Nothing fails.
 #[test]
 fn an_item_that_changes_between_two_pages_moves() {
     let items = (1..=6).map(|n| item(n, "An item")).collect();
@@ -647,7 +647,7 @@ fn an_issue_is_the_item_with_all_of_its_text() {
         "canceledAt": null,
         "state": states[1],
         "team": { "key": "MYAPP", "states": { "nodes": states } },
-        "creator": user("chris"),
+        "creator": user("robin"),
         "botActor": null,
         "assignee": user("robin"),
         "labels": labels,
@@ -678,28 +678,84 @@ fn an_issue_is_the_item_with_all_of_its_text() {
     );
 }
 
+/// The numbers of the comments on a page, in its order.
+fn numbers(comments: &Value) -> Vec<usize> {
+    let number = |c: &Value| c["body"].as_str()?.strip_prefix("comment ")?.parse().ok();
+    let nodes = comments["nodes"].as_array().unwrap();
+    nodes.iter().map(|c| number(c).unwrap()).collect()
+}
+
+/// T3 reads the next page as older comments, and its agent tool reads the first page only.
 #[test]
-fn comments_page_from_the_oldest_to_the_newest() {
+fn comments_page_from_the_newest_to_the_oldest() {
     let long = Item {
         comments: comments(120),
         ..item(1, "Much discussed")
     };
     let adapter = Adapter::start(FakeGonk::holding(vec![long]));
-    let first = json!({ "id": "MYAPP-1", "first": 50, "after": null });
-    let list = ["issue", "comments"];
-    let (lengths, all) = adapter.pages("T3Comments", first, &list);
-    assert_eq!(lengths, [50, 50, 20]);
-    let said: Vec<_> = all.iter().map(|c| c["body"].as_str().unwrap()).collect();
-    let expected: Vec<_> = (1..=120).map(|n| format!("comment {n}")).collect();
-    assert_eq!(said, expected);
-    // T3 asks for the first page with the issue, and for the rest with this query.
+    let page = |after: &Value| {
+        let next = json!({ "id": "MYAPP-1", "first": 50, "after": after });
+        adapter.data("T3Comments", next)["issue"]["comments"].clone()
+    };
+    let list = |range: std::ops::RangeInclusive<usize>| range.collect::<Vec<_>>();
+    // T3 asks for the first page with the issue, and for the rest with the other query.
     let issue = adapter.data("T3Issue", json!({ "id": "MYAPP-1", "comments": 50 }));
-    let page = &issue["issue"]["comments"];
-    assert_eq!(page["nodes"][49]["body"], "comment 50");
-    let after = &page["pageInfo"]["endCursor"];
-    let next = json!({ "id": "MYAPP-1", "first": 50, "after": after });
-    let next = adapter.data("T3Comments", next);
-    assert_eq!(next["issue"]["comments"]["nodes"][0]["body"], "comment 51");
+    let first = &issue["issue"]["comments"];
+    assert_eq!(numbers(first), list(71..=120));
+    assert_eq!(page(&Value::Null), *first);
+
+    // Comments that arrive between two pages change nothing that follows.
+    adapter.gonk.items.lock().unwrap()[0].comments = comments(123);
+    let second = page(&first["pageInfo"]["endCursor"]);
+    assert_eq!(numbers(&second), list(21..=70));
+    let third = page(&second["pageInfo"]["endCursor"]);
+    assert_eq!(numbers(&third), list(1..=20));
+    let last = json!({ "hasNextPage": false, "endCursor": null });
+    assert_eq!(third["pageInfo"], last);
+    assert_eq!(numbers(&page(&Value::Null)), list(74..=123));
+
+    // A page that is exactly the rest is the last one.
+    adapter.gonk.items.lock().unwrap()[0].comments = comments(50);
+    let whole = page(&Value::Null);
+    assert_eq!((numbers(&whole), &whole["pageInfo"]), (list(1..=50), &last));
+    // Fewer comments than the cursor says are left: the newest of them follow.
+    let fewer = page(&first["pageInfo"]["endCursor"]);
+    assert_eq!(numbers(&fewer), list(1..=50));
+
+    // A position in the list that began with the oldest is not one in this list.
+    let old = "the comments of urn:iki:ledger:my-app:item:01test1";
+    let old = ikigai_t3_adapter::cursor::write(old, 50).unwrap();
+    let asked = json!({ "id": "MYAPP-1", "first": 50, "after": old });
+    assert_eq!(adapter.refused("T3Comments", asked), NO_CURSOR);
+}
+
+/// JSON writes a control character as six bytes, so an answer can be far longer than its text.
+#[test]
+fn an_answer_is_measured_as_it_is_sent() {
+    let long = Item {
+        body: "\u{1}".repeat(340_000),
+        ..item(1, "Long")
+    };
+    let adapter = Adapter::start(FakeGonk::holding(vec![long]));
+    let sent = |times: usize| {
+        let fields: String = (0..times).map(|n| format!("a{n}:description ")).collect();
+        let query = format!("query T3Issue{{issue(id:\"MYAPP-1\"){{{fields}}}}}");
+        let reply = adapter.call().query(&query).send();
+        let length: usize = reply.header("content-length").unwrap().parse().unwrap();
+        assert!(length <= MAX_REPLY, "{length}");
+        (reply, length)
+    };
+    let (reply, length) = sent(2);
+    assert_eq!(length, reply.body.to_string().len());
+    assert!(length > 2 * 6 * 340_000);
+    for times in [3, 12] {
+        let (reply, _) = sent(times);
+        assert_eq!(reply.status, 200);
+        assert_eq!(
+            reply.refusal(),
+            "The answer comes to more than 4096 KiB, the most this adapter sends."
+        );
+    }
 }
 
 /// A ledger with no code or no grant is not in `teams`, and neither says that gonk has it.

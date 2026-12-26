@@ -220,7 +220,13 @@ fn read_page(value: &toml::Value) -> Result<String, String> {
                 return false;
             };
             let web = ["http", "https"].contains(&uri.scheme_str().unwrap_or_default());
-            let host = uri.authority().is_some_and(|a| !a.as_str().contains('@'));
+            // The host and a port that is one, and no more: the parser accepts `:80`, `host:99999`
+            // and `robin@host`.
+            let host = uri.host().unwrap_or_default();
+            let port = uri.port_u16();
+            let written = port.map_or(host.to_string(), |port| format!("{host}:{port}"));
+            let whole = uri.authority().is_some_and(|a| a.as_str() == written);
+            let host = !host.is_empty() && port != Some(0) && whole;
             // The parser drops a `#` and what is after it.
             web && host && uri.path() == "/" && !page.contains(['?', '#'])
         })
@@ -329,6 +335,12 @@ mod tests {
             "https://gonk.test/#a",
             "https://robin@gonk.test",
             "https://gonk .test",
+            "http://",
+            "http://:80",
+            "http://localhost:",
+            "http://localhost:0",
+            "http://localhost:99999",
+            "http://localhost:http",
         ] {
             assert_eq!(
                 page(&at(other)).unwrap_err(),

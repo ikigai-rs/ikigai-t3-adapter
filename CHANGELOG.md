@@ -10,8 +10,9 @@ that carries it.
 - It reads gonk over QUIC with a certificate enrolled by `ikigai-gonk client add`, and gives T3
   each ledger that certificate may read as a team.
 - T3 shows the items of a ledger as issues, with their state, labels, claim, text and comments. Lists
-  can be filtered by state, label and who has claimed the item, searched, sorted and paged. Searching
-  for an item's number finds that item first.
+  can be filtered by state, by label and to what you have claimed, searched, sorted and paged.
+  Searching for an item's number also finds that item, on the first page. Comments start with the
+  newest.
 - A filter gonk cannot be asked for, such as the author, is refused with a sentence. So are a page that
   cannot be continued and an operation T3 `v0.1.17` does not send.
 - One request makes at most three reads of gonk, and its answer is at most 4 MiB. An answer of gonk's
@@ -26,7 +27,8 @@ that carries it.
   the next query tries again. A ledger added to the certificate's grant, or taken from it, shows at
   the next query. If gonk has a new certificate, a sentence says to copy it.
 - New settings: `t3-adapter.gonk`, `t3-adapter.cert-dir`, `t3-adapter.server-cert`, and
-  `t3-adapter.gonk-page`, which says where the links T3 opens lead. A private key
+  `t3-adapter.gonk-page`, which says where the links T3 opens lead. A program from before
+  `t3-adapter.gonk-page` does not start while that line is in `config.toml`. A private key
   that others on the machine can open stops the start.
 - `key new` makes the key T3 sends, prints it once and keeps only its SHA-256 and its expiry, 90
   days on. An expired key is answered with a sentence that says how to replace it.

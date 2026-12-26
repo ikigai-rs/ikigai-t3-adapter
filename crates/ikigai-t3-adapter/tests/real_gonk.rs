@@ -165,9 +165,12 @@ fn t3_reads_the_items_of_a_ledger() {
             &[("item", item), ("reason", reason), ("content", "Closed.")],
         );
     }
-    for comment in ["one", "two \u{202e}\u{1f600}", "three"] {
-        write("comment", &[("item", "1"), ("content", comment)]);
+    let last = "the last \u{202e}\u{1f600}";
+    for n in 1..=51 {
+        let comment = format!("comment {n}");
+        write("comment", &[("item", "1"), ("content", &comment)]);
     }
+    write("comment", &[("item", "1"), ("content", last)]);
 
     let home = tempfile::tempdir().unwrap();
     configure(home.path(), &gonk, &folder);
@@ -224,7 +227,7 @@ fn t3_reads_the_items_of_a_ledger() {
     let issue = data(
         &adapter,
         "T3Issue",
-        json!({ "id": "MYAPP-1", "comments": 2 }),
+        json!({ "id": "MYAPP-1", "comments": 50 }),
     )["issue"]
         .clone();
     assert_eq!(issue["title"], "Crash at noon");
@@ -234,13 +237,22 @@ fn t3_reads_the_items_of_a_ledger() {
     let url = format!("http://localhost:{port}/l/my-app/item/1");
     assert_eq!(issue["url"], url);
     let page = &issue["comments"];
-    assert_eq!(page["nodes"][0]["body"], "one");
-    assert_eq!(page["nodes"][1]["body"], "two \u{202e}\u{1f600}");
+    // Filed with a certificate and no author's name, so this is all that gonk says of who did.
+    for user in [&issue["creator"], &page["nodes"][0]["user"]] {
+        let name = user["displayName"].as_str().unwrap();
+        let digits = name.strip_prefix("urn:iki:host:gonk:client:").unwrap();
+        assert!(digits.len() == 64 && digits.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+    // The newest 50, the oldest of them first.
+    assert_eq!(page["nodes"].as_array().unwrap().len(), 50);
+    assert_eq!(page["nodes"][0]["body"], "comment 3");
+    assert_eq!(page["nodes"][49]["body"], last);
     let after = &page["pageInfo"]["endCursor"];
-    let rest = json!({ "id": issue["id"], "first": 2, "after": after });
+    let rest = json!({ "id": issue["id"], "first": 50, "after": after });
     let rest = data(&adapter, "T3Comments", rest)["issue"]["comments"].clone();
-    assert_eq!(rest["nodes"].as_array().unwrap().len(), 1);
-    assert_eq!(rest["nodes"][0]["body"], "three");
+    assert_eq!(rest["nodes"].as_array().unwrap().len(), 2);
+    assert_eq!(rest["nodes"][0]["body"], "comment 1");
+    assert_eq!(rest["nodes"][1]["body"], "comment 2");
     assert_eq!(rest["pageInfo"]["hasNextPage"], false);
     let id = &rest["nodes"][0]["id"];
     let comment = data(&adapter, "T3CommentReactions", json!({ "id": id }));

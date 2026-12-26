@@ -18,8 +18,8 @@ use crate::cursor;
 use crate::filter::{self, Wanted};
 use crate::gonk::{Gonk, GonkError, Team as GonkTeam};
 use crate::items::{Item, Sort, Status, MAX_NUMBER};
-use crate::reads::{Asked, Charge, Reads, FIELD, PATIENCE};
-use crate::text::{brief, log};
+use crate::reads::{About, Asked, Charge, Reads, FIELD, PATIENCE};
+use crate::text::brief;
 
 /// Answers every mutation.
 pub const READ_ONLY: &str =
@@ -92,7 +92,7 @@ fn sent(ctx: &Context<'_>, argument: &str) -> Result<Value> {
     Ok(found.map_or(Value::Null, |(_, value)| value))
 }
 
-/// Where a page starts.
+/// Where a page starts, or for comments where it ends.
 fn start(list: &str, after: Option<&str>) -> Result<usize> {
     match after {
         None => Ok(0),
@@ -105,11 +105,7 @@ fn page_info(list: &str, next: usize, total: usize) -> Result<PageInfo> {
     if next >= total {
         return Ok(PageInfo::LAST);
     }
-    let cursor = cursor::write(list, next).ok_or_else(|| Error::new(NO_CURSOR))?;
-    Ok(PageInfo {
-        has_next_page: true,
-        end_cursor: Some(cursor),
-    })
+    PageInfo::next_at(list, next)
 }
 
 /// The issue T3 names, by a key such as `MYAPP-12` or by the id this adapter gave it. A ledger T3 is
@@ -204,21 +200,23 @@ impl Query {
                 })?)
             }
         };
-        let teams = ctx.data::<Asked>()?.teams(ctx.data::<Reads>()?).await;
-        let teams = teams.map_err(said)?;
+        let reads = ctx.data::<Reads>()?;
+        let teams = ctx.data::<Asked>()?.teams(reads).await.map_err(said)?;
         let wanted = |team: &&GonkTeam| {
             let is = |code: &String| team.code.eq_ignore_ascii_case(code);
             code.as_ref().is_none_or(is)
         };
         let mut teams: Vec<GonkTeam> = teams.iter().filter(wanted).cloned().collect();
-        if teams.len() > first {
-            let left_out: Vec<&str> = teams[first..].iter().map(|t| t.ledger.as_str()).collect();
-            log(&format!(
+        // A question about one ledger says nothing about the rest.
+        if code.is_none() {
+            let left_out: Vec<&str> = teams.iter().skip(first).map(|t| &*t.ledger).collect();
+            let line = format!(
                 "T3 reads at most {first} ledgers, so these are not shown: {}.",
                 left_out.join(", ")
-            ));
-            teams.truncate(first);
+            );
+            reads.say(About::Ledgers, "", (!left_out.is_empty()).then_some(line));
         }
+        teams.truncate(first);
         Ok(TeamConnection {
             nodes: teams.into_iter().map(Team).collect(),
         })
@@ -540,19 +538,28 @@ impl Issue {
     /// Without `first`, every one of them.
     async fn labels(&self, ctx: &Context<'_>, first: Option<i32>) -> Result<IssueLabelConnection> {
         let labels = &self.item.labels;
-        let first = first.map_or(Ok(labels.len()), page_size)?;
-        if labels.len() > first {
-            log(&format!(
-                "T3 reads at most {first} labels of {}-{}, which has {}.",
-                self.team.code,
-                self.item.number,
-                labels.len()
-            ));
-        }
+        // T3 asks for both in one query, and only the one with a `first` can leave any out.
+        let first = match first {
+            None => labels.len(),
+            Some(first) => {
+                let first = page_size(first)?;
+                let line = format!(
+                    "T3 reads at most {first} labels of {}-{}, which has {}.",
+                    self.team.code,
+                    self.item.number,
+                    labels.len()
+                );
+                let line = (labels.len() > first).then_some(line);
+                let reads = ctx.data::<Reads>()?;
+                reads.say(About::ItemLabels, &self.item.iri, line);
+                first
+            }
+        };
         IssueLabelConnection::of(ctx.data::<Asked>()?, labels, first)
     }
 
-    /// The oldest first, as gonk has them.
+    /// The first page is the newest comments, and each next page the ones just before those. Inside
+    /// a page the oldest is first. T3 puts each page in front of what it has, in the order it came.
     async fn comments(
         &self,
         ctx: &Context<'_>,
@@ -567,11 +574,16 @@ impl Issue {
                 "Comments are listed by `createdAt` and nothing else.",
             ));
         }
-        let list = format!("the comments of {}", self.item.iri);
-        let offset = start(&list, after.as_deref())?;
+        // A comment is only ever added at the end, so the number of older ones stays right when more
+        // arrive between two pages.
+        let list = format!("the comments of {}, newest page first", self.item.iri);
         let total = self.item.comments.len();
-        let next = offset + first;
-        let listed = offset..next.min(total);
+        let end = match after {
+            None => total,
+            Some(after) => start(&list, Some(&after))?.min(total),
+        };
+        let older = end.saturating_sub(first);
+        let listed = older..end;
         let length = listed.len() * (FIELD + size_of::<Comment>());
         ctx.data::<Asked>()?.charge(length).map_err(Error::new)?;
         Ok(CommentConnection {
@@ -581,7 +593,11 @@ impl Issue {
                     at,
                 })
                 .collect(),
-            page_info: page_info(&list, next, total)?,
+            page_info: if older == 0 {
+                PageInfo::LAST
+            } else {
+                PageInfo::next_at(&list, older)?
+            },
         })
     }
 
@@ -843,6 +859,15 @@ impl PageInfo {
         has_next_page: false,
         end_cursor: None,
     };
+
+    /// There is another page, which `at` finds again.
+    fn next_at(list: &str, at: usize) -> Result<PageInfo> {
+        let cursor = cursor::write(list, at).ok_or_else(|| Error::new(NO_CURSOR))?;
+        Ok(PageInfo {
+            has_next_page: true,
+            end_cursor: Some(cursor),
+        })
+    }
 
     /// The end of a list T3 reads one page of. It shows that there is more, and the list takes no
     /// cursor, so there is none to give.
