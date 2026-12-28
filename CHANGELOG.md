@@ -21,7 +21,7 @@ that carries it.
   `--base-dir`, opening the Linear row, sending the key with Enter, binding the project to a ledger
   and finding "Issues". It
   says what was tried with T3 `v0.1.17` and what was not.
-- The release workflow for a signed binary is drafted as `release/release.yml`.
+- A release workflow builds, signs and notarizes a binary for each `v*` tag.
 
 - A read gonk refuses is told to T3 in a sentence a person can act on, chosen by the kind of the
   refusal: over budget, such as a slow query, too busy, denied, not available, a connection lost, or

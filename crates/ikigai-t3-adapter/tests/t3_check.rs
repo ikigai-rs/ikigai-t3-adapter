@@ -82,8 +82,10 @@ fn a_difference_carries_no_control_characters() {
     assert!(fixture.contains("\u{1b}]0;title\u{7}\u{1b}[31mred\u{1b}[0m\r\tend"));
     let (code, said) = check("escape");
     assert_eq!(code, Some(1), "{said}");
+    // macOS's diff starts a new `+` line at a carriage return and GNU's does not.
     assert!(
-        said.contains("\n+    # ]0;title[31mred[0m\n+\tend\n"),
+        said.contains("\n+    # ]0;title[31mred[0m\n+\tend\n")
+            || said.contains("\n+    # ]0;title[31mred[0m\tend\n"),
         "{said:?}"
     );
     assert!(

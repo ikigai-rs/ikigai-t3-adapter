@@ -2,9 +2,6 @@
 # release-binaries.yml as ikigai-gonk's release.yml builds gonk: `--locked` from the tag, archived
 # with a SHA-256 sum and a build-provenance attestation, and attached to the tag's GitHub release.
 #
-# It lives in release/ because a worker cannot push under .github/workflows; a person moves it to
-# .github/workflows/release.yml unchanged.
-#
 # An older tag gets its release by hand: run this workflow with `tag` set (Actions → release →
 # Run workflow, or `gh workflow run release.yml -R ikigai-rs/ikigai-t3-adapter -f tag=v0.1.0`).
 #
