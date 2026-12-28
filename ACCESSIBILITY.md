@@ -20,8 +20,8 @@ Adapted from the [ACCESSIBILITY.md template](https://github.com/mgifford/ACCESSI
 | Private channel | [private vulnerability reporting](https://github.com/ikigai-rs/ikigai-t3-adapter/security/advisories/new), for anything security-sensitive |
 | Target | WCAG 2.2 Level AA, for any page or terminal that presents this output |
 | Status | Evaluation in progress. No conformance claim. |
-| Last reviewed | 2026-12-26 |
-| Next review | when T3 Code itself has been run against the program |
+| Last reviewed | 2026-12-28 |
+| Next review | when T3 Code's panel has been heard with a screen reader |
 
 ## Commitment
 
@@ -50,10 +50,10 @@ What T3 Code receives, and shows as the detail of a failure, one sentence each:
 | A query that is too deep, too wide or malformed | The query nests 16 levels deep, and this adapter answers at most 15. | `tests/door.rs`, exact |
 | A query with too many brackets | The query has 401 opening brackets, and this adapter reads at most 128. | `tests/program.rs`, in part |
 | A query whose values nest too deep, or are too many or too long | The query comes to more than 2000 values once its variables are written out. | `tests/program.rs`, exact |
-| A query the schema does not have | The GraphQL library's own sentence, which names the field. | `tests/operations.rs`, in part |
+| A query the schema does not have | This adapter, for T3 Code v0.1.17 and v0.1.18, cannot answer this query: and the GraphQL library's own sentence, which names the field, such as Unknown field "favoriteColor" on type "User". | `tests/operations.rs`, exact for one; in part for a filter |
 | A change to a ledger | gonk ledgers are read-only through T3. Make this change on gonk's own page. | `tests/operations.rs`, exact |
-| An operation T3 does not send | T3 Code v0.1.17 does not send the query `X`, so this adapter does not answer it. | `tests/operations.rs`, exact |
-| An operation without a name | T3 Code v0.1.17 names every operation it sends, and this one has no name, so this adapter does not answer it. | `tests/operations.rs`, exact |
+| An operation T3 does not send | T3 sent the query `X`, which T3 Code v0.1.17 and v0.1.18 do not send, so this adapter does not answer it. If T3 was updated, update this adapter too. | `tests/operations.rs`, exact |
+| An operation without a name | T3 Code v0.1.17 and v0.1.18 name every operation they send, and this one has no name, so this adapter does not answer it. | `tests/operations.rs`, exact |
 | An issue or comment that is not there, or is in a ledger T3 is not shown | The issue `MYAPP-99` was not found in the ledgers T3 is shown. | `tests/items.rs`, exact |
 | A code T3 is not shown | T3 is shown no ledger with the code `X`. It is shown those that have a code and that gonk lets this adapter read. | `tests/items.rs`, exact |
 | A filter gonk has no answer for | The gonk adapter cannot filter by author: gonk's list of items has no author filter. | `tests/items.rs`, exact |
@@ -85,7 +85,7 @@ What the terminal shows, all of it on standard error except the key, `--help` an
 
 | Kind | Example | Test |
 |---|---|---|
-| The start: version and supported T3, address, what to set for T3, the key's expiry | Listening at http://127.0.0.1:1071/graphql | `tests/program.rs`, exact except the dates |
+| The start: version and supported T3, such as "for T3 Code v0.1.17 and v0.1.18.", address, what to set for T3, the key's expiry | Listening at http://127.0.0.1:1071/graphql | `tests/program.rs`, exact except the dates |
 | The start and `check`: which gonk and which certificate | gonk is at 127.0.0.1:1062. The certificate is /home/robin/.config/ikigai/t3-adapter/gonk/client.crt, with the fingerprint, and its 64 hexadecimal digits | `tests/program.rs`, exact |
 | The start and `check`: a ledger that is shown, or that there is none | T3 shows the ledger `my-app` as MYAPP. | `tests/program.rs`, exact |
 | The start and `check`, with no codes file | There is no codes file /home/robin/.config/ikigai/t3-adapter/codes.toml, so every ledger gets a new code. If T3 has shown your ledgers before, stop this program and bring the file back first. | `tests/program.rs`, exact |
@@ -114,9 +114,26 @@ What the terminal shows, all of it on standard error except the key, `--help` an
 | A connection that could not be accepted | A connection could not be accepted, the system's reason, and: This is said once, until a minute passes without it. | `tests/program.rs`, exact except the reason |
 | A system service that failed | The program could not start its threads, and the system's reason | none |
 | Items gonk itself cannot read | gonk cannot read an item of `my-app`, so T3 is not shown it: and the item's name in gonk | `tests/program.rs`, exact |
+| One of T3's operations in a new form, while it runs | T3 sent its operation `T3Viewer` in a form T3 Code v0.1.17 and v0.1.18 do not send. It is answered if it is valid, and refused with the reason if not. If T3 was updated, update this adapter too. Each new form is said once. | `tests/program.rs`, exact |
 | Labels that may be missing from T3's list | T3 is offered the labels of the 500 items of `my-app` that changed last, because the ledger has more items than that. | `tests/program.rs`, exact |
 | Labels of one item left out because T3 reads 250 at most | T3 reads at most 250 labels of MYAPP-1, which has 251. | `tests/program.rs`, exact |
 | Ledgers left out because T3 reads 250 at most | T3 reads at most 250 ledgers, so these are not shown: a, b. | `tests/program.rs`, exact |
+
+What `scripts/t3-check` prints, on standard output, for whoever runs it or reads its job's log:
+
+| Kind | Example | Test |
+|---|---|---|
+| The queries are the same | The queries of T3 Code v0.1.18 are the same as those of T3 Code v0.1.17. | `tests/t3_check.rs`, exact but the release |
+| The queries differ, with the difference | The queries of T3 Code v0.1.19 differ from those of T3 Code v0.1.17, which this adapter answers. A query that changed may still be answered; one that is new is refused. The difference, with - for v0.1.17 and + for T3 Code v0.1.19: and the lines of `diff -u` | `tests/t3_check.rs`, in part |
+| The setting is still read | T3 Code v0.1.18 still reads T3CODE_LINEAR_API_URL. | `tests/t3_check.rs`, exact but the release |
+| The read of the setting is not found, outside comments | T3 Code v0.1.19 does not read T3CODE_LINEAR_API_URL in LinearApi.ts in the one way this script knows, Config.String("T3CODE_LINEAR_API_URL") outside a comment. If it no longer reads it, a T3 server of that release would send the adapter's key to Linear, and say "Linear rejected the API key". Do not use that release with the adapter until a person has read its LinearApi.ts. | `tests/t3_check.rs`, exact but the release, for a fixture without the name and one with it only in comments |
+| It could not tell, on standard error | t3-check could not tell: https://raw.githubusercontent.com/pingdotgg/t3code/v9.9.9/packages/issue-tracker-linear/src/server/LinearApi.graphql could not be read. Or: https://github.com/pingdotgg/t3code/releases/latest redirects to no release tag. Each failed try of curl prints its own line before it. | none: it needs the network; run by hand for `--tag v9.9.9`, exit 2 |
+
+T3's lines in the difference are printed without control characters other than tab and newline, so
+an escape sequence in a release cannot move the cursor, retitle the terminal or color a job log.
+
+The diff marks lines with `-` and `+`, which a screen reader reads as "dash" and "plus"; the sentence
+before it says which is which.
 
 ### Not ours to fix, still ours to report
 
@@ -144,11 +161,14 @@ No conformance claim. The output has been tested for its words, and not with ass
 | Check | Result | Evidence |
 |---|---|---|
 | Refusals over HTTP are the exact sentences above | Pass | `cargo test --test door --test operations --test items`, for the rows marked exact |
+| `scripts/t3-check` prints the sentences above | Pass | `cargo test --test t3_check` |
+| `scripts/t3-check` prints T3's lines without control characters | Pass | `cargo test --test t3_check a_difference_carries_no_control_characters`, on `scripts/fixtures/escape` |
 | Terminal text is the sentences above | Pass | `cargo test --lib --test program --test quic`, for the parts the table names |
 | Outside text cannot send control characters to the terminal | Pass | the documentation test on `plain` in `src/text.rs`; `cargo test --test quic what_gonk_returns` for gonk's words |
 | No meaning carried by color | Pass | the program emits no color or style codes: `grep -rn '\\x1b\|\\u{1b}' crates/*/src` finds only the example in `text.rs` that escapes one |
 | Terminal text read by a screen reader | Blocked | no screen-reader session has been run |
-| Sentences heard in T3 Code's panel with a screen reader | Blocked | T3 Code has not been run against this program yet |
+| Sentences heard in T3 Code's panel with a screen reader | Blocked | T3 Code v0.1.17 was run against this program on 2026-12-26, without a screen reader |
+| T3 Code used with the keyboard alone | Blocked | not tried |
 
 **No screen reader has been used on any of this output.**
 
@@ -202,6 +222,12 @@ read.
 - 2026-12-26: a read gonk refuses is said by its kind: over budget, too busy, denied, not available,
   a connection lost, or another reason. gonk's own words are no longer shown in T3, and go to the log
   with the operation and the ledger.
+- 2026-12-28: T3 Code v0.1.18 is named beside v0.1.17. Sentences for an operation T3 sends in a new
+  form, the release named before the library's reason a query is not valid, and the words of
+  `scripts/t3-check`.
+- 2026-12-28, second round: `scripts/t3-check` looks for the read of the setting outside comments and
+  says when it does not find the one it knows; T3's lines lose their control characters. The line for
+  an operation in a new form says it is refused if it is not valid.
 
 ## References
 

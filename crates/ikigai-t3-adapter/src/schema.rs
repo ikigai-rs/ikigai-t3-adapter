@@ -15,6 +15,7 @@ use async_graphql::{
 use serde::{Deserialize, Serialize};
 
 use crate::cursor;
+use crate::drift::Validation;
 use crate::filter::{self, Wanted};
 use crate::gonk::{Gonk, GonkError, Team as GonkTeam};
 use crate::items::{Item, Sort, Status, MAX_NUMBER};
@@ -66,6 +67,7 @@ pub fn schema_with_patience(gonk: Arc<dyn Gonk>, site: Site, patience: Duration)
         .data(Reads::new(gonk, patience))
         .data(site)
         .extension(Charge)
+        .extension(Validation)
         .disable_introspection()
         .finish()
 }

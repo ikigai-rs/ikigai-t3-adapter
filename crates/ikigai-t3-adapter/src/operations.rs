@@ -29,7 +29,7 @@ pub const MUTATIONS: [&str; 5] = [
 pub fn check(document: &ExecutableDocument) -> Result<(), String> {
     let DocumentOperations::Multiple(operations) = &document.operations else {
         return Err(format!(
-            "T3 Code {SUPPORTED_T3} names every operation it sends, and this one has no name, so \
+            "T3 Code {SUPPORTED_T3} name every operation they send, and this one has no name, so \
              this adapter does not answer it."
         ));
     };
@@ -41,8 +41,8 @@ pub fn check(document: &ExecutableDocument) -> Result<(), String> {
         };
         if !known.contains(&name.as_str()) {
             return Err(format!(
-                "T3 Code {SUPPORTED_T3} does not send the {} `{}`, so this adapter does not \
-                 answer it.",
+                "T3 sent the {} `{}`, which T3 Code {SUPPORTED_T3} do not send, so this adapter \
+                 does not answer it. If T3 was updated, update this adapter too.",
                 operation.node.ty,
                 brief(name)
             ));

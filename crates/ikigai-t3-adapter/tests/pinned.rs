@@ -5,10 +5,12 @@ mod common;
 use common::generated::Generated;
 use common::operations::Operations;
 use data_encoding::HEXLOWER;
-use ikigai_t3_adapter::SUPPORTED_T3;
+use ikigai_t3_adapter::{PINNED_T3, SUPPORTED_T3};
 use sha2::{Digest, Sha256};
 
-/// The release, and the SHA-256 of its `SHA256SUMS`. They change together or a test fails.
+/// The supported releases as every sentence names them, the release the copies are from, and the
+/// SHA-256 of its `SHA256SUMS`. They change together or a test fails.
+const SUPPORTED: &str = "v0.1.17 and v0.1.18";
 const PIN: (&str, &str) = (
     "v0.1.17",
     "1db3308ec0482d9d93154a0d2f63e20951668321faf1bcffd861ce64f835addd",
@@ -21,7 +23,9 @@ fn digest(file: &str) -> String {
 
 #[test]
 fn the_copies_are_the_supported_releases_files() {
-    assert_eq!(SUPPORTED_T3, PIN.0);
+    assert_eq!(SUPPORTED_T3, SUPPORTED);
+    assert_eq!(PINNED_T3, PIN.0);
+    assert!(SUPPORTED_T3.starts_with(PINNED_T3));
     assert_eq!(digest("SHA256SUMS"), PIN.1);
     let sums = std::fs::read_to_string(common::pinned("SHA256SUMS")).unwrap();
     let mut listed = Vec::new();
