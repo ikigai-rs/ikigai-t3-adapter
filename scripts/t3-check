@@ -1,10 +1,11 @@
 #!/bin/sh
 # t3-check: says whether T3 Code's newest release still sends the queries this adapter answers.
 #
-# It reads T3's newest release tag, fetches that release's `LinearApi.graphql` and `LinearApi.ts`,
+# It reads T3's newest release tag from where GitHub's releases/latest page redirects, fetches that release's `LinearApi.graphql` and `LinearApi.ts`,
 # compares the first with the pinned copy under crates/ikigai-t3-adapter/tests/t3/, and checks that
-# the second still reads T3CODE_LINEAR_API_URL. It fails, in words, when either has changed. It runs
-# none of T3's code and posts nothing anywhere: it only reads public files over HTTPS.
+# the second still has the read Config.String("T3CODE_LINEAR_API_URL") outside comments. It fails, in words, when either has changed. It runs
+# none of T3's code and posts nothing anywhere: it only reads public files over HTTPS. T3's text
+# is printed without control characters other than tab and newline.
 #
 #   scripts/t3-check                 the newest release
 #   scripts/t3-check --tag v0.1.18   a release by its tag
@@ -39,9 +40,42 @@ case "${1-}" in
   *) usage ;;
 esac
 
+# curl's own --retry can exit 0 after a 404 or a body cut short (curl 8.14.1 on macOS), so each
+# attempt is checked here, and the third failure is the answer.
 fetch() {
-  curl --fail --location --silent --show-error --retry 3 --proto '=https' --output "$2" "$1" \
-    || cannot "$1 could not be read."
+  n=1
+  until curl --fail --location --silent --show-error --proto '=https' --output "$2" "$1"; do
+    [ "$n" -lt 3 ] || cannot "$1 could not be read."
+    n=$((n + 1))
+    sleep 2
+  done
+}
+
+# Where https://github.com/$REPO/releases/latest redirects: .../releases/tag/v0.1.18.
+# This is not GitHub's API, whose 60 requests an hour without a token a shared runner may use up.
+latest_tag() {
+  url=https://github.com/$REPO/releases/latest
+  n=1
+  until to=$(curl --fail --silent --show-error --proto '=https' --output /dev/null \
+    --write-out '%{redirect_url}' "$url"); do
+    [ "$n" -lt 3 ] || cannot "$url could not be read."
+    n=$((n + 1))
+    sleep 2
+  done
+  case "$to" in
+    "https://github.com/$REPO/releases/tag/"?*) echo "${to##*/}" ;;
+  esac
+}
+
+# T3's text without control characters other than tab and newline, for a terminal and a job log.
+plain() {
+  LC_ALL=C tr -d '\000-\010\013-\037\177'
+}
+
+# LinearApi.ts without its comment lines and the ends of lines after " //".
+code_of() {
+  sed -e '/^[[:space:]]*\/\//d' -e '/^[[:space:]]*\/\*/d' -e '/^[[:space:]]*\*/d' \
+    -e 's,[[:space:]]//.*$,,' "$1"
 }
 
 if [ -n "$from" ]; then
@@ -52,10 +86,8 @@ else
   dir=$(mktemp -d)
   trap 'rm -rf "$dir"' EXIT
   if [ -z "$tag" ]; then
-    fetch "https://api.github.com/repos/$REPO/releases/latest" "$dir/latest.json"
-    # The one field that is needed, read without a JSON tool: "tag_name": "v0.1.18",
-    tag=$(sed -n 's/^ *"tag_name": *"\([^"]*\)".*/\1/p' "$dir/latest.json" | head -n 1)
-    [ -n "$tag" ] || cannot "GitHub's answer for T3's newest release names no tag."
+    tag=$(latest_tag) || exit 2
+    [ -n "$tag" ] || cannot "https://github.com/$REPO/releases/latest redirects to no release tag."
   fi
   case "$tag" in
     *[!A-Za-z0-9._-]*) cannot "the tag \`$tag\` is not one this script reads." ;;
@@ -78,15 +110,17 @@ else
   echo "A query that changed may still be answered; one that is new is refused. The difference,"
   echo "with - for $PINNED_TAG and + for $name:"
   echo
-  diff -u "$PINNED" "$dir/LinearApi.graphql" | sed '1,2d' || true
+  diff -u "$PINNED" "$dir/LinearApi.graphql" | sed '1,2d' | plain || true
   echo
 fi
-if grep -q 'T3CODE_LINEAR_API_URL' "$dir/LinearApi.ts"; then
+READ='Config.String("T3CODE_LINEAR_API_URL")'
+if code_of "$dir/LinearApi.ts" | grep -qF "$READ"; then
   echo "$Name still reads T3CODE_LINEAR_API_URL."
 else
   failed=1
-  echo "$Name no longer reads T3CODE_LINEAR_API_URL in LinearApi.ts. A T3 server of that"
-  echo "release would send the adapter's key to Linear, and say \"Linear rejected the API key\"."
-  echo "Do not use that release with the adapter."
+  echo "$Name does not read T3CODE_LINEAR_API_URL in LinearApi.ts in the one way this script"
+  echo "knows, $READ outside a comment. If it no longer reads it, a T3 server of that release"
+  echo "would send the adapter's key to Linear, and say \"Linear rejected the API key\"."
+  echo "Do not use that release with the adapter until a person has read its LinearApi.ts."
 fi
 exit "$failed"

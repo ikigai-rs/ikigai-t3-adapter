@@ -8,7 +8,7 @@ Shows [gonk](https://github.com/ikigai-rs/ikigai-gonk) ledgers in the Issues pan
 T3 says this for three different things. The first is what to expect after T3 is updated:
 
 - **T3 no longer reads `T3CODE_LINEAR_API_URL`**, and sent the key to Linear itself. Go back to the
-  release of T3 that worked, and see whether another one still reads it with
+  release of T3 that worked, with `t3 update <version>` (T3's `docs/user/updating.md`), and see whether another one still reads it with
   [`scripts/t3-check`](#when-t3-changes) before you update again. The key opens nothing except this
   program on this machine, but it has been sent to Linear, so replace it all the same with
   `ikigai-t3-adapter key new`.
@@ -61,7 +61,7 @@ You need a running gonk, and cargo to build this program with.
    cargo install --locked --path crates/ikigai-t3-adapter
    ```
 
-   Once there is a release, it has a signed and notarized binary for Macs, with a SHA-256 sum and a
+   Once there is a release, it has a signed and notarized binary for Macs with Apple silicon, with a SHA-256 sum and a
    build attestation to check it with:
 
    ```sh
@@ -103,15 +103,19 @@ You need a running gonk, and cargo to build this program with.
 
    A ledger with nothing filed in it is not listed by gonk, and so is not shown.
 
-5. **Make the key and start.** Leave `serve` running:
+5. **Make the key and start.** `key new` prints the key once: keep it, because step 9 needs it.
+   Leave `serve` running:
 
    ```sh
    ikigai-t3-adapter key new
    ikigai-t3-adapter serve
    ```
 
-6. **Start T3's server** with the setting `serve` printed. Choose a folder for T3's own data, here
-   `~/t3-gonk`, and use the same folder in the next step. `t3` is T3 Code's own command:
+6. **Start T3's server** with the setting `serve` printed. `t3` is T3 Code's own command. The desktop
+   app bundles it: see Settings, About, "t3 command". Otherwise install it as T3's own instructions
+   say. `t3 --version` says which release it is. Choose a folder for T3's own data, here `~/t3-gonk`.
+   Every `t3` command in these steps takes the same `--base-dir`. A new folder is a T3 of its own,
+   without the projects and threads of the T3 you may use already:
 
    ```sh
    T3CODE_LINEAR_API_URL=http://127.0.0.1:1071/graphql t3 serve --base-dir ~/t3-gonk
@@ -121,7 +125,8 @@ You need a running gonk, and cargo to build this program with.
    not again until it is restarted. Without `--base-dir`, T3 uses `~/.t3`.
 
 7. **Sign in to T3 itself.** T3 asks for a one-time token of its own. It is not this program's key.
-   In another terminal, with the same folder:
+   `t3 serve` prints a `Token:` and a `Pairing URL:` when it starts: use those first. If they were
+   used or have expired, make new ones in another terminal, with the same folder:
 
    ```sh
    t3 pair --base-dir ~/t3-gonk
@@ -133,19 +138,30 @@ You need a running gonk, and cargo to build this program with.
    of step 6 is not running, or was started with another folder.
 
 8. **Add a project in T3.** Choose "Add project", then "Local folder", and give the path of the
-   folder you work in, such as `~/projects/my-app`. `t3 project add ~/projects/my-app`
-   does the same from a terminal.
+   folder you work in, such as `~/projects/my-app`. From a terminal, with the same folder as the
+   server:
+
+   ```sh
+   t3 project add --base-dir ~/t3-gonk ~/projects/my-app
+   ```
+
+   Without `--base-dir`, the project is added to the T3 in `~/.t3`, not to this one.
 
 9. **Give T3 the key and bind the project to a ledger.** In T3's settings, open "Source control &
-   issues". Under "Issue trackers", paste the key from step 5 into Linear's "Personal API key"
-   field. A "Projects" row then appears: for your project, pick the ledger's code, such as
-   `my-app (MYAPP)`, where it says "Not bound". The project's Issues panel shows that ledger.
+   issues". Under "Issue trackers", the Linear row starts closed: open it with the arrow at its
+   right, "Toggle Linear details". The key field and "Projects" are inside. Paste the key from
+   step 5 into "Personal API key" and press Enter. There is no save button: the key is sent on Enter,
+   or when the field loses focus. In "Projects", for your project, pick the ledger's code, such as
+   `my-app (MYAPP)`, where it says "Not bound". The issues are under "Issues" in the sidebar, or
+   "Open issues" in the command palette.
 
 Steps 6 to 9 were written from T3's source at `v0.1.17` and `v0.1.18`, where they are the same, and
 not from a screen. The trial of 2026-12-26 went through them with `v0.1.17` but did not record their
-words. Not seen on a screen: the pairing page and its field, the "Add project" and "Local folder"
-choices and the path they ask for, `t3 project add`, the settings page, the "Projects" row, the
-"Not bound" text, and the ledger shown as `my-app (MYAPP)`.
+words. Not seen on a screen: the `Token:` and `Pairing URL:` lines of `t3 serve`, the pairing page and its field, the "Add project" and "Local folder"
+choices and the path they ask for, `t3 project add`, the settings page, the Linear row and its
+"Toggle Linear details" arrow, the key sent on Enter with no save button, the "Projects" row, the
+"Not bound" text, the ledger shown as `my-app (MYAPP)`, "Issues" in the sidebar, "Open issues" in
+the command palette, and "t3 command" under Settings, About.
 
 gonk may be stopped and started at any time. While it is down, T3 shows a sentence that says so, and
 the next query after it is back is answered.
@@ -257,7 +273,7 @@ A new T3 release may change its queries, or stop reading `T3CODE_LINEAR_API_URL`
   supports and says to update this program.
 - **One of T3's queries in a new form** is still answered while it is valid. One line where `serve`
   runs says so, once for each new form: "T3 sent its operation `T3Issues` in a form T3 Code v0.1.17
-  and v0.1.18 do not send." The comparison is of the parsed query, so spacing and comments do not
+  and v0.1.18 do not send. It is answered if it is valid, and refused with the reason if not." The comparison is of the parsed query, so spacing and comments do not
   count.
 - **A query in a new form that is not valid** is refused, with the releases this program supports
   and the reason, such as the field it does not have.
@@ -269,9 +285,12 @@ A new T3 release may change its queries, or stop reading `T3CODE_LINEAR_API_URL`
   scripts/t3-check --tag v0.1.18    # one release
   ```
 
-  It reads that release's `LinearApi.graphql` and `LinearApi.ts` from GitHub, and fails with the
+  It reads the newest tag from where `https://github.com/pingdotgg/t3code/releases/latest` redirects,
+  not from GitHub's API, and that release's `LinearApi.graphql` and `LinearApi.ts` from GitHub. It
+  looks for the read `Config.String("T3CODE_LINEAR_API_URL")` outside comments, and fails with the
   difference in words if the queries changed or the setting is gone. It runs none of T3's code and
-  posts nothing. It needs `sh`, `curl`, `diff` and `cmp`.
+  posts nothing. T3's lines are printed without control characters. It needs `sh`, `curl`, `sed`,
+  `tr`, `diff` and `cmp`.
 
 ## What does not work
 

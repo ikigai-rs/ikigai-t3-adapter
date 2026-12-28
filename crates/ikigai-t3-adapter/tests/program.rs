@@ -1043,8 +1043,8 @@ fn a_changed_operation_is_answered_and_said_once_for_each_form() {
         more.ok()
     };
     let sentence = "T3 sent its operation `T3Viewer` in a form T3 Code v0.1.17 and v0.1.18 do not \
-                    send. It is answered while it is valid. If T3 was updated, update this \
-                    adapter too. Each new form is said once.";
+                    send. It is answered if it is valid, and refused with the reason if not. If \
+                    T3 was updated, update this adapter too. Each new form is said once.";
     // T3's own form, and the same with other spacing and a comment, say nothing.
     assert_eq!(said(&pinned), None);
     let respaced = format!("# T3\n{}", pinned.replace("\n", "\n\n  "));

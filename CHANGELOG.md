@@ -12,9 +12,14 @@ that carries it.
   refused with the supported releases and the library's reason. An operation T3 does not send is
   refused with a sentence that says to update this program.
 - `scripts/t3-check` says whether T3's newest release, or one named, still sends the same queries
-  and still reads `T3CODE_LINEAR_API_URL`, and fails with the difference in words if not.
+  and still reads `T3CODE_LINEAR_API_URL`, and fails with the difference in words if not. It looks
+  for the read `Config.String("T3CODE_LINEAR_API_URL")` outside comments, prints T3's lines without
+  control characters, reads the newest tag from GitHub's `releases/latest` redirect instead of its
+  API, and retries each download itself, because curl's `--retry` can report success on a 404.
 - The README starts with what "Linear rejected the API key" means, and has the steps in T3 itself:
-  starting its server, signing in with `t3 pair`, adding a project and binding it to a ledger. It
+  starting its server, signing in with its `Token:` or `t3 pair`, adding a project with the same
+  `--base-dir`, opening the Linear row, sending the key with Enter, binding the project to a ledger
+  and finding "Issues". It
   says what was tried with T3 `v0.1.17` and what was not.
 - The release workflow for a signed binary is drafted as `release/release.yml`.
 

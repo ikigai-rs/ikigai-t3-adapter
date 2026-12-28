@@ -56,8 +56,8 @@ fn seen() -> &'static Mutex<HashSet<[u8; 32]>> {
 pub fn changed(name: &str) -> String {
     format!(
         "T3 sent its operation `{}` in a form T3 Code {SUPPORTED_T3} do not send. It is answered \
-         while it is valid. If T3 was updated, update this adapter too. Each new form is said \
-         once.",
+         if it is valid, and refused with the reason if not. If T3 was updated, update this \
+         adapter too. Each new form is said once.",
         brief(name)
     )
 }
