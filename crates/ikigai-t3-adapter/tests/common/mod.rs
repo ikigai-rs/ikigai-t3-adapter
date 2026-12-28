@@ -21,14 +21,14 @@ use ikigai_t3_adapter::key::KeyFile;
 use ikigai_t3_adapter::quic::READ_LIMIT;
 use ikigai_t3_adapter::reads::PATIENCE;
 use ikigai_t3_adapter::schema::{self, Site};
-use ikigai_t3_adapter::SUPPORTED_T3;
+use ikigai_t3_adapter::PINNED_T3;
 use jiff::Timestamp;
 
 /// A file copied from the supported T3 release.
 pub fn pinned(file: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/t3")
-        .join(SUPPORTED_T3)
+        .join(PINNED_T3)
         .join(file)
 }
 

@@ -5,6 +5,19 @@ that carries it.
 
 ## Unreleased
 
+- T3 Code `v0.1.18` is supported beside `v0.1.17`: it sends the same queries. Every sentence that
+  names a release names both.
+- When T3 sends one of its operations in a form neither release sends, it is answered while it is
+  valid, and one line where `serve` runs says so, once for each new form. One that is not valid is
+  refused with the supported releases and the library's reason. An operation T3 does not send is
+  refused with a sentence that says to update this program.
+- `scripts/t3-check` says whether T3's newest release, or one named, still sends the same queries
+  and still reads `T3CODE_LINEAR_API_URL`, and fails with the difference in words if not.
+- The README starts with what "Linear rejected the API key" means, and has the steps in T3 itself:
+  starting its server, signing in with `t3 pair`, adding a project and binding it to a ledger. It
+  says what was tried with T3 `v0.1.17` and what was not.
+- The release workflow for a signed binary is drafted as `release/release.yml`.
+
 - A read gonk refuses is told to T3 in a sentence a person can act on, chosen by the kind of the
   refusal: over budget, such as a slow query, too busy, denied, not available, a connection lost, or
   another reason. gonk's own words, such as "Narrow the query", are no longer shown in T3. They go to

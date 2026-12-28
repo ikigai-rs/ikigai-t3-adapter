@@ -1,0 +1,92 @@
+#!/bin/sh
+# t3-check: says whether T3 Code's newest release still sends the queries this adapter answers.
+#
+# It reads T3's newest release tag, fetches that release's `LinearApi.graphql` and `LinearApi.ts`,
+# compares the first with the pinned copy under crates/ikigai-t3-adapter/tests/t3/, and checks that
+# the second still reads T3CODE_LINEAR_API_URL. It fails, in words, when either has changed. It runs
+# none of T3's code and posts nothing anywhere: it only reads public files over HTTPS.
+#
+#   scripts/t3-check                 the newest release
+#   scripts/t3-check --tag v0.1.18   a release by its tag
+#   scripts/t3-check --from DIR      the two files in DIR, as a test does
+#
+# Exit status: 0 when nothing changed, 1 when something did, 2 when it could not tell.
+set -eu
+
+REPO=pingdotgg/t3code
+WHERE=packages/issue-tracker-linear/src/server
+HERE=$(cd "$(dirname "$0")" && pwd)
+PINNED_DIR=$(ls -d "$HERE"/../crates/ikigai-t3-adapter/tests/t3/v*/ | head -n 1)
+PINNED="$PINNED_DIR/LinearApi.graphql"
+PINNED_TAG=$(basename "$PINNED_DIR")
+
+usage() {
+  echo "Usage: $0 [--tag TAG | --from DIR]" >&2
+  exit 2
+}
+
+cannot() {
+  echo "t3-check could not tell: $*" >&2
+  exit 2
+}
+
+tag=
+from=
+case "${1-}" in
+  "") ;;
+  --tag) [ $# -eq 2 ] || usage; tag=$2 ;;
+  --from) [ $# -eq 2 ] || usage; from=$2 ;;
+  *) usage ;;
+esac
+
+fetch() {
+  curl --fail --location --silent --show-error --retry 3 --proto '=https' --output "$2" "$1" \
+    || cannot "$1 could not be read."
+}
+
+if [ -n "$from" ]; then
+  dir=$from
+  name="the copy in $from"
+  Name="The copy in $from"
+else
+  dir=$(mktemp -d)
+  trap 'rm -rf "$dir"' EXIT
+  if [ -z "$tag" ]; then
+    fetch "https://api.github.com/repos/$REPO/releases/latest" "$dir/latest.json"
+    # The one field that is needed, read without a JSON tool: "tag_name": "v0.1.18",
+    tag=$(sed -n 's/^ *"tag_name": *"\([^"]*\)".*/\1/p' "$dir/latest.json" | head -n 1)
+    [ -n "$tag" ] || cannot "GitHub's answer for T3's newest release names no tag."
+  fi
+  case "$tag" in
+    *[!A-Za-z0-9._-]*) cannot "the tag \`$tag\` is not one this script reads." ;;
+  esac
+  for file in LinearApi.graphql LinearApi.ts; do
+    fetch "https://raw.githubusercontent.com/$REPO/$tag/$WHERE/$file" "$dir/$file"
+  done
+  name="T3 Code $tag"
+  Name=$name
+fi
+[ -f "$dir/LinearApi.graphql" ] || cannot "$dir has no LinearApi.graphql."
+[ -f "$dir/LinearApi.ts" ] || cannot "$dir has no LinearApi.ts."
+
+failed=0
+if cmp -s "$PINNED" "$dir/LinearApi.graphql"; then
+  echo "The queries of $name are the same as those of T3 Code $PINNED_TAG."
+else
+  failed=1
+  echo "The queries of $name differ from those of T3 Code $PINNED_TAG, which this adapter answers."
+  echo "A query that changed may still be answered; one that is new is refused. The difference,"
+  echo "with - for $PINNED_TAG and + for $name:"
+  echo
+  diff -u "$PINNED" "$dir/LinearApi.graphql" | sed '1,2d' || true
+  echo
+fi
+if grep -q 'T3CODE_LINEAR_API_URL' "$dir/LinearApi.ts"; then
+  echo "$Name still reads T3CODE_LINEAR_API_URL."
+else
+  failed=1
+  echo "$Name no longer reads T3CODE_LINEAR_API_URL in LinearApi.ts. A T3 server of that"
+  echo "release would send the adapter's key to Linear, and say \"Linear rejected the API key\"."
+  echo "Do not use that release with the adapter."
+fi
+exit "$failed"

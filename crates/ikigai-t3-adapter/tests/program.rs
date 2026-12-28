@@ -145,7 +145,7 @@ fn it_says_which_gonk_which_ledgers_where_it_listens_and_which_t3() {
         ikigai_quic::fingerprint_of_pem(&std::fs::read_to_string(&crt).unwrap()).unwrap();
     let version = env!("CARGO_PKG_VERSION");
     let said = [
-        format!("ikigai-t3-adapter {version}, for T3 Code v0.1.17."),
+        format!("ikigai-t3-adapter {version}, for T3 Code v0.1.17 and v0.1.18."),
         format!("gonk is at {}.", serving.gonk.address),
         format!(
             "The certificate is {}, with the fingerprint {fingerprint}.",
@@ -193,7 +193,7 @@ fn check_says_the_same_and_changes_nothing() {
     let said = text(&good.stderr);
     assert!(good.status.success(), "{said}");
     let lines: Vec<&str> = said.lines().collect();
-    assert!(lines[0].ends_with(", for T3 Code v0.1.17."));
+    assert!(lines[0].ends_with(", for T3 Code v0.1.17 and v0.1.18."));
     assert_eq!(lines[1], format!("gonk is at {}.", gonk.address));
     assert!(lines[2].starts_with("The certificate is "));
     assert_eq!(
@@ -801,6 +801,12 @@ fn ledgers_t3_does_not_read_are_logged_once() {
     let said = serving.later.recv_timeout(Duration::from_secs(5)).unwrap();
     let line = "T3 reads at most 250 ledgers, so these are not shown: l250, l251.";
     assert_eq!(said, line);
+    // The question about one ledger is not in T3's own form, and that is said once too.
+    let said = serving.later.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(
+        said.starts_with("T3 sent its operation `T3Team` in a form "),
+        "{said}"
+    );
     let more = serving.later.recv_timeout(Duration::from_millis(200));
     assert!(more.is_err(), "{more:?}");
 }
@@ -1018,4 +1024,37 @@ fn a_read_gonk_refuses_is_said_in_words_a_person_can_act_on() {
     );
     let more = serving.later.recv_timeout(Duration::from_millis(200));
     assert!(more.is_err(), "{more:?}");
+}
+
+/// T3 sending one of its operations in a new form is said once for each form, and the form is
+/// answered while it validates. The form is told by its parsed document, so T3's own form with other
+/// spacing is not a change.
+#[test]
+fn a_changed_operation_is_answered_and_said_once_for_each_form() {
+    let home = tempfile::tempdir().unwrap();
+    let serving = Serving::start(home.path());
+    let pinned = common::operations::Operations::pinned().document("T3Viewer");
+    let said = |form: &str| {
+        let reply = serving.call().query(form).send();
+        assert_eq!(reply.status, 200, "{form}");
+        assert!(reply.body.get("errors").is_none(), "{}", reply.body);
+        assert_eq!(reply.body["data"]["viewer"]["id"], "author:t3-adapter");
+        let more = serving.later.recv_timeout(Duration::from_millis(500));
+        more.ok()
+    };
+    let sentence = "T3 sent its operation `T3Viewer` in a form T3 Code v0.1.17 and v0.1.18 do not \
+                    send. It is answered while it is valid. If T3 was updated, update this \
+                    adapter too. Each new form is said once.";
+    // T3's own form, and the same with other spacing and a comment, say nothing.
+    assert_eq!(said(&pinned), None);
+    let respaced = format!("# T3\n{}", pinned.replace("\n", "\n\n  "));
+    assert_eq!(said(&respaced), None);
+    // A new form, then the same again, then another.
+    let renamed = pinned.replacen("  organization {", "  org: organization {", 1);
+    assert_ne!(renamed, pinned);
+    assert_eq!(said(&renamed).as_deref(), Some(sentence));
+    assert_eq!(said(&renamed), None);
+    let twice = pinned.replacen("urlKey", "urlKey\n    urlKey", 1);
+    assert_eq!(said(&twice).as_deref(), Some(sentence));
+    assert_eq!(said(&twice), None);
 }

@@ -1,2 +1,4 @@
 # The pinned T3 files are checked by SHA-256, so git never converts their line endings.
 crates/ikigai-t3-adapter/tests/t3/** -text linguist-vendored
+# The script compares these with the pinned copy byte for byte.
+scripts/fixtures/** -text

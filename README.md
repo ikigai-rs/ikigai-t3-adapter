@@ -3,9 +3,37 @@
 Shows [gonk](https://github.com/ikigai-rs/ikigai-gonk) ledgers in the Issues panel of
 [T3 Code](https://github.com/pingdotgg/t3code), read-only, with no change to T3 and none to gonk.
 
-**Status: it shows ledgers, their items and the comments on them.** It answers every query T3 Code
-`v0.1.17` sends to read issues. It has been tested with those queries and not yet with T3 itself. It
-is not released, so you build it with cargo.
+## If T3 says "Linear rejected the API key"
+
+T3 says this for three different things. The first is what to expect after T3 is updated:
+
+- **T3 no longer reads `T3CODE_LINEAR_API_URL`**, and sent the key to Linear itself. Go back to the
+  release of T3 that worked, and see whether another one still reads it with
+  [`scripts/t3-check`](#when-t3-changes) before you update again. The key opens nothing except this
+  program on this machine, but it has been sent to Linear, so replace it all the same with
+  `ikigai-t3-adapter key new`.
+- **The key in T3 is not this program's current one.** Make a new one with
+  `ikigai-t3-adapter key new` and paste it into T3's "Personal API key" field.
+- **This program took T3 for a web page and refused it.** That happens if T3's server sends an
+  `Origin`, `Cookie` or `Sec-Fetch-Site` header. Node's own `fetch`, which the supported releases
+  use, sends none of them.
+
+If a new key is rejected too, it is the first or the last, and another key will not help.
+
+## Status
+
+**It shows ledgers, their items and the comments on them.** It supports T3 Code `v0.1.17`
+and `v0.1.18`, which send the same queries. It is not released yet, so you build it with cargo.
+
+On 2026-12-26 a person used it with T3 Code `v0.1.17`: T3 connected, the issue list loaded and items
+opened. Nobody has run it with `v0.1.18` yet. These have not been tried in T3 itself:
+
+- a search by an item's number
+- a second page of a list
+- the order of comments past the newest 50
+- the refusal of an edit
+- starting a thread from an item
+- using T3 with the keyboard alone
 
 ## How it works
 
@@ -19,8 +47,9 @@ reads from gonk instead:
 3. This program checks the request, reads gonk, and answers in Linear's shapes: a ledger is a
    team, and an item is an issue.
 
-It supports T3 Code `v0.1.17`. `T3CODE_LINEAR_API_URL` is a setting T3 uses for its own tests and
-does not promise to keep.
+It supports T3 Code `v0.1.17` and `v0.1.18`. `T3CODE_LINEAR_API_URL` is a setting T3 uses for its own
+tests and does not promise to keep. `scripts/t3-check` says whether T3's newest release still reads
+it and still sends the same queries; see [When T3 changes](#when-t3-changes).
 
 ## Connect it
 
@@ -30,6 +59,16 @@ You need a running gonk, and cargo to build this program with.
 
    ```sh
    cargo install --locked --path crates/ikigai-t3-adapter
+   ```
+
+   Once there is a release, it has a signed and notarized binary for Macs, with a SHA-256 sum and a
+   build attestation to check it with:
+
+   ```sh
+   shasum -a 256 -c ikigai-t3-adapter-<tag>-aarch64-apple-darwin.tar.gz.sha256
+   gh attestation verify ikigai-t3-adapter-<tag>-aarch64-apple-darwin.tar.gz \
+     --repo ikigai-rs/ikigai-t3-adapter \
+     --signer-workflow ikigai-rs/.github/.github/workflows/release-binaries.yml
    ```
 
 2. **Enroll it with gonk.** On the machine gonk runs on, name each ledger T3 may show, and no more:
@@ -71,12 +110,42 @@ You need a running gonk, and cargo to build this program with.
    ikigai-t3-adapter serve
    ```
 
-6. **Start T3's server** with the setting `serve` printed, and paste the key into T3's Linear key
-   field:
+6. **Start T3's server** with the setting `serve` printed. Choose a folder for T3's own data, here
+   `~/t3-gonk`, and use the same folder in the next step. `t3` is T3 Code's own command:
 
    ```sh
-   T3CODE_LINEAR_API_URL=http://127.0.0.1:1071/graphql
+   T3CODE_LINEAR_API_URL=http://127.0.0.1:1071/graphql t3 serve --base-dir ~/t3-gonk
    ```
+
+   The setting must be there when the server starts: T3 reads it the first time it uses Linear, and
+   not again until it is restarted. Without `--base-dir`, T3 uses `~/.t3`.
+
+7. **Sign in to T3 itself.** T3 asks for a one-time token of its own. It is not this program's key.
+   In another terminal, with the same folder:
+
+   ```sh
+   t3 pair --base-dir ~/t3-gonk
+   ```
+
+   It prints a `Pairing URL:`, a `Token:` and when it expires: five minutes on, and it works once.
+   Open the URL, or paste the token into the "Pairing token" field of the page "Pair with this
+   environment" and choose "Continue". If it says "No running T3 Code server found.", the server
+   of step 6 is not running, or was started with another folder.
+
+8. **Add a project in T3.** Choose "Add project", then "Local folder", and give the path of the
+   folder you work in, such as `~/projects/my-app`. `t3 project add ~/projects/my-app`
+   does the same from a terminal.
+
+9. **Give T3 the key and bind the project to a ledger.** In T3's settings, open "Source control &
+   issues". Under "Issue trackers", paste the key from step 5 into Linear's "Personal API key"
+   field. A "Projects" row then appears: for your project, pick the ledger's code, such as
+   `my-app (MYAPP)`, where it says "Not bound". The project's Issues panel shows that ledger.
+
+Steps 6 to 9 were written from T3's source at `v0.1.17` and `v0.1.18`, where they are the same, and
+not from a screen. The trial of 2026-12-26 went through them with `v0.1.17` but did not record their
+words. Not seen on a screen: the pairing page and its field, the "Add project" and "Local folder"
+choices and the path they ask for, `t3 project add`, the settings page, the "Projects" row, the
+"Not bound" text, and the ledger shown as `my-app (MYAPP)`.
 
 gonk may be stopped and started at any time. While it is down, T3 shows a sentence that says so, and
 the next query after it is back is answered.
@@ -102,7 +171,7 @@ shows as `urn:iki:host:gonk:client:` and the 64 characters of that certificate's
 item gonk sends has no other name for it.
 
 **Text is shown as it was written.** The program sends an item's body and comments to T3 unchanged,
-and T3 shows them as Markdown. T3 v0.1.17 removes unsafe HTML and links such as `javascript:`. It
+and T3 shows them as Markdown. T3 removes unsafe HTML and links such as `javascript:`. It
 may load pictures a body names, from wherever they are.
 
 **Lists come in pages.** T3 asks for 50 at a time, and gonk is asked again for each page. An item that
@@ -160,20 +229,6 @@ project's ledger by its code, so it may then show one ledger for another.
 
 If a new code cannot be written down, its ledger is not shown, one line says why, and the others are.
 
-## If T3 says "Linear rejected the API key"
-
-T3 says this for three different things:
-
-- **The key in T3 is not this program's current one.** Make a new one with
-  `ikigai-t3-adapter key new` and paste it into T3.
-- **T3 no longer reads `T3CODE_LINEAR_API_URL`** and sent the key to Linear itself. The key opens
-  nothing except this program on this machine. Replace it all the same.
-- **This program took T3 for a web page and refused it.** That happens if T3's server sends an
-  `Origin`, `Cookie` or `Sec-Fetch-Site` header. Node's own `fetch`, which the
-  supported version uses, sends none of them.
-
-If a new key is rejected too, it is one of the last two, and another key will not help.
-
 ## If gonk refuses a read
 
 T3 shows one of these sentences, chosen by the kind of refusal gonk sent and never by its words.
@@ -193,6 +248,38 @@ cost gonk the same the second time.
 For the list of ledgers the sentences say "list its ledgers", and for one issue "read this issue",
 without the narrower filter. A gonk that does not answer at all is said as before.
 [ACCESSIBILITY.md](ACCESSIBILITY.md) lists every sentence this program says.
+
+## When T3 changes
+
+A new T3 release may change its queries, or stop reading `T3CODE_LINEAR_API_URL`.
+
+- **A query this program does not know** is refused, with a sentence that names the releases it
+  supports and says to update this program.
+- **One of T3's queries in a new form** is still answered while it is valid. One line where `serve`
+  runs says so, once for each new form: "T3 sent its operation `T3Issues` in a form T3 Code v0.1.17
+  and v0.1.18 do not send." The comparison is of the parsed query, so spacing and comments do not
+  count.
+- **A query in a new form that is not valid** is refused, with the releases this program supports
+  and the reason, such as the field it does not have.
+- **A release that no longer reads the setting** cannot be seen from here: T3 sends the key to
+  Linear and says "Linear rejected the API key". Check a release before you update T3:
+
+  ```sh
+  scripts/t3-check                  # T3's newest release
+  scripts/t3-check --tag v0.1.18    # one release
+  ```
+
+  It reads that release's `LinearApi.graphql` and `LinearApi.ts` from GitHub, and fails with the
+  difference in words if the queries changed or the setting is gone. It runs none of T3's code and
+  posts nothing. It needs `sh`, `curl`, `diff` and `cmp`.
+
+## What does not work
+
+- Every change from T3 is refused: ledgers are read-only here.
+- An item's closing date, its history, reactions and attachments are empty, because gonk has none
+  of them to give.
+- T3's assignee picker is empty, and lists cannot be filtered by author or by who was mentioned.
+- Only T3 Code `v0.1.17` and `v0.1.18` are supported, and only `v0.1.17` has been run with it.
 
 ## Commands
 
@@ -236,7 +323,7 @@ large once its fragments and variables are written out where they are used.
 It serves 64 connections at once and tells the next client that it is full. A connection that says
 nothing is closed after 10 seconds.
 
-It answers only the 12 operations T3 `v0.1.17` sends, by their names. It makes at most three reads of
+It answers only the 12 operations T3 `v0.1.17` and `v0.1.18` send, by their names. It makes at most three reads of
 gonk for one request, waits 15 seconds for them together, and sends an answer of at most 4 MiB.
 
 Every change T3 asks for is refused: ledgers are read-only here. gonk would refuse it too, because

@@ -106,10 +106,13 @@ fn every_pinned_operation_validates_and_no_mutation_reaches_gonk() {
 fn an_operation_t3_does_not_send_is_refused() {
     let adapter = Adapter::start(FakeGonk::with(&[("my-app", "MYAPP")]));
     let not_sent = |what: &str| {
-        format!("T3 Code v0.1.17 does not send the {what}, so this adapter does not answer it.")
+        format!(
+            "T3 sent the {what}, which T3 Code v0.1.17 and v0.1.18 do not send, so this adapter \
+             does not answer it. If T3 was updated, update this adapter too."
+        )
     };
-    let no_name = "T3 Code v0.1.17 names every operation it sends, and this one has no name, so \
-                   this adapter does not answer it.";
+    let no_name = "T3 Code v0.1.17 and v0.1.18 name every operation they send, and this one has \
+                   no name, so this adapter does not answer it.";
     let pinned = Operations::pinned();
     let viewer = pinned.document("T3Viewer");
     for (query, says) in [
@@ -174,6 +177,28 @@ fn t3s_largest_query_is_far_inside_the_bounds() {
     }
     assert_eq!((brackets, depth, selections), (49, 6, 164));
     assert_eq!((value_depth, values), (6, 43));
+}
+
+/// A known operation whose document does not validate is refused with the library's reason, after
+/// a sentence naming the supported releases. Nothing reaches gonk.
+#[test]
+fn a_known_operation_that_does_not_validate_is_refused_naming_the_releases() {
+    let adapter = Adapter::start(FakeGonk::with(&[("my-app", "MYAPP")]));
+    let changed = Operations::pinned().document("T3Viewer").replacen(
+        "viewer {",
+        "viewer {\n    favoriteColor",
+        1,
+    );
+    assert!(changed.contains("favoriteColor"));
+    let reply = adapter.call().query(&changed).send();
+    assert_eq!(reply.status, 200);
+    assert_eq!(
+        reply.refusal(),
+        "This adapter, for T3 Code v0.1.17 and v0.1.18, cannot answer this query: Unknown field \
+         \"favoriteColor\" on type \"User\"."
+    );
+    assert!(reply.body.get("data").is_none_or(Value::is_null));
+    assert_eq!(adapter.gonk.asked.load(Ordering::SeqCst), 0);
 }
 
 #[test]

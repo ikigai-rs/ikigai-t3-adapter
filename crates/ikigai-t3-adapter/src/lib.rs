@@ -14,6 +14,7 @@ pub mod config;
 pub mod cursor;
 pub mod document;
 pub mod door;
+pub mod drift;
 pub mod filter;
 pub mod gonk;
 pub mod items;
@@ -25,6 +26,10 @@ pub mod reads;
 pub mod schema;
 pub mod text;
 
-/// The one T3 Code release this adapter supports, as T3 tags it. The queries it answers are the
-/// ones T3 sends at this tag, copied under `tests/t3/`.
-pub const SUPPORTED_T3: &str = "v0.1.17";
+/// The T3 Code releases this adapter supports, as T3 tags them, said in the one way every sentence
+/// says them. They send the same queries, copied under `tests/t3/` from [`PINNED_T3`].
+pub const SUPPORTED_T3: &str = "v0.1.17 and v0.1.18";
+
+/// The release the copies under `tests/t3/` are from, and the name of their directory. The other
+/// supported release's files are the same, byte for byte, as `tests/t3/README.md` says.
+pub const PINNED_T3: &str = "v0.1.17";

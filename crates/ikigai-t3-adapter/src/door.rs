@@ -30,6 +30,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 
 use crate::document;
+use crate::drift;
 use crate::key::{day, KeyFile, Verdict};
 use crate::operations;
 use crate::reads::{too_large, MAX_REPLY};
@@ -229,6 +230,7 @@ impl Desk {
             })?;
         let document = document::parse(&request.query, &request.variables)
             .and_then(|document| operations::check(&document).map(|()| document))
+            .inspect(drift::notice)
             .map_err(|why| Refusal(StatusCode::OK, why))?;
         // The log names the operation a read of gonk was for, and a request with one operation
         // need not name it outside the document.
