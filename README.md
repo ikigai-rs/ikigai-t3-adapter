@@ -25,7 +25,8 @@ If a new key is rejected too, it is the first or the last, and another key will 
 ## Status
 
 **It shows ledgers, their items and the comments on them.** It supports T3 Code `v0.1.17`
-and `v0.1.18`, which send the same queries. It is not released yet, so you build it with cargo.
+and `v0.1.18`, which send the same queries. Its first release is
+[`v0.1.0`](https://github.com/ikigai-rs/ikigai-t3-adapter/releases/tag/v0.1.0).
 
 On 2026-12-26 a person used it with T3 Code `v0.1.17`: T3 connected, the issue list loaded and items
 opened. On 2026-12-29 a person used it with T3 Code `v0.1.17` again, found that it worked, and saw a
@@ -57,22 +58,26 @@ it and still sends the same queries; see [When T3 changes](#when-t3-changes).
 
 ## Connect it
 
-You need a running gonk, and cargo to build this program with.
+You need a running gonk. On anything but a Mac with Apple silicon you also need cargo, to build this
+program with.
 
-1. **Install it**, from a clone of this repository:
-
-   ```sh
-   cargo install --locked --path crates/ikigai-t3-adapter
-   ```
-
-   Once there is a release, it has a signed and notarized binary for Macs with Apple silicon, with a SHA-256 sum and a
-   build attestation to check it with:
+1. **Install it.** The [release](https://github.com/ikigai-rs/ikigai-t3-adapter/releases) has a signed
+   and notarized binary for Macs with Apple silicon, with a SHA-256 sum and a build attestation.
+   Download the archive and its `.sha256` into one folder, and check them there, with the release's tag
+   in place of `<tag>`:
 
    ```sh
    shasum -a 256 -c ikigai-t3-adapter-<tag>-aarch64-apple-darwin.tar.gz.sha256
    gh attestation verify ikigai-t3-adapter-<tag>-aarch64-apple-darwin.tar.gz \
      --repo ikigai-rs/ikigai-t3-adapter \
      --signer-workflow ikigai-rs/.github/.github/workflows/release-binaries.yml
+   ```
+
+   Then unpack it and put `ikigai-t3-adapter` in a folder on your `PATH`. On any other machine, build
+   it with cargo:
+
+   ```sh
+   cargo install --locked --git https://github.com/ikigai-rs/ikigai-t3-adapter --tag <tag> ikigai-t3-adapter
    ```
 
 2. **Enroll it with gonk.** On the machine gonk runs on, name each ledger T3 may show, and no more:

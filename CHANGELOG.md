@@ -3,7 +3,10 @@
 Every change a person running this program would notice goes here, newest first, under the release
 that carries it.
 
-## Unreleased
+## 0.1.0 (2026-12-29)
+
+The first release. The entries are newest first, so an early one may describe what a later one
+changed.
 
 - A comment can be written on an item from T3's Issues panel, in a ledger whose grant allows it.
   It is the only change T3 can make; every other change is still refused, and the sentence now says

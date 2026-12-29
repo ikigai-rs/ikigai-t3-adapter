@@ -14,7 +14,7 @@ Adapted from the [ACCESSIBILITY.md template](https://github.com/mgifford/ACCESSI
 | Field | Value |
 |---|---|
 | Project | ikigai-t3-adapter: a command-line program whose words appear in a terminal and in T3 Code's Issues panel |
-| Published at | not published: runs locally |
+| Published at | [a GitHub release](https://github.com/ikigai-rs/ikigai-t3-adapter/releases); runs locally |
 | Owner | the maintainers of this repository |
 | Report a barrier | [a GitHub issue](https://github.com/ikigai-rs/ikigai-t3-adapter/issues/new) |
 | Private channel | [private vulnerability reporting](https://github.com/ikigai-rs/ikigai-t3-adapter/security/advisories/new), for anything security-sensitive |
