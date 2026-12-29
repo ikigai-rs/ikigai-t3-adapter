@@ -293,3 +293,105 @@ fn t3_reads_the_items_of_a_ledger() {
         );
     }
 }
+
+/// The README's grant for comments: the read, and the two scopes a comment needs.
+const COMMENT_SCOPES: [&str; 2] = [
+    "urn:cap:ledger:comment:my-app",
+    "urn:cap:store:write:graph:urn:iki:ledger:graph:my-app",
+];
+
+#[test]
+#[ignore = "needs the released ikigai-gonk; run with `cargo test --test real_gonk -- --ignored`"]
+fn t3_comments_with_the_comment_grant_and_can_do_nothing_else() {
+    let mut gonk = Gonk::scratch();
+    let writer = gonk.add("writer", &["my-app=write"]);
+    let folder = gonk.add("t3-adapter", &["my-app=read"]);
+    gonk.start();
+    let writer = Client::with(&writer, gonk.address);
+    writer.file("my-app", "An item").unwrap();
+
+    let home = tempfile::tempdir().unwrap();
+    configure(home.path(), &gonk, &folder);
+    let adapter = Serving::configured(home.path(), gonk);
+    let as_adapter = || Client::with(&folder, adapter.gonk.address);
+    let issue = data(
+        &adapter,
+        "T3Issue",
+        json!({ "id": "MYAPP-1", "comments": 50 }),
+    );
+    let id = issue["issue"]["id"].clone();
+    let comment = |body: &str| {
+        let input = json!({ "input": { "issueId": id, "body": body } });
+        let reply = adapter.call().graphql("T3CommentCreate", input).send();
+        assert_eq!(reply.status, 200);
+        reply
+    };
+
+    // With the read grant, which every certificate had until now: refused, and nothing changes.
+    let before = as_adapter().items("my-app");
+    let refused = comment("Read only.");
+    assert_eq!(
+        refused.refusal(),
+        "This program was given read access to the ledger `my-app` and not the right to comment \
+         in it, so nothing was written. The section \"Allow comments\" of ikigai-t3-adapter's \
+         README says how to allow it."
+    );
+    assert_eq!(as_adapter().items("my-app"), before);
+
+    // With the README's grant, the comment is written as it came, once, under the adapter's name.
+    adapter
+        .gonk
+        .add_with("t3-adapter", &["my-app=read"], &COMMENT_SCOPES);
+    let body = "# From T3\r\n---\n@robin \"quoted\" \\ \u{1f600}";
+    let written = comment(body);
+    assert!(written.body.get("errors").is_none(), "{}", written.body);
+    assert_eq!(written.body["data"]["commentCreate"]["success"], true);
+    Generated::pinned()
+        .check("T3CommentCreate", &written.body["data"])
+        .unwrap();
+    let comments = data(
+        &adapter,
+        "T3Comments",
+        json!({ "id": id, "first": 50, "after": null }),
+    )["issue"]["comments"]["nodes"]
+        .clone();
+    let comments = comments.as_array().unwrap();
+    assert_eq!(comments.len(), 1, "{comments:?}");
+    assert_eq!(comments[0]["body"], body);
+    let crt = std::fs::read_to_string(folder.join("client.crt")).unwrap();
+    let fingerprint = ikigai_quic::fingerprint_of_pem(&crt).unwrap();
+    assert_eq!(
+        comments[0]["user"]["displayName"],
+        format!("urn:iki:host:gonk:client:{fingerprint}")
+    );
+    let item = as_adapter().items("my-app");
+    assert!(item.contains("An item"), "{item}");
+
+    // The same certificate still cannot claim or close, there or through T3.
+    let after = as_adapter().items("my-app");
+    for (what, args) in [
+        ("claim", vec![("item", "1"), ("content", "t3")]),
+        (
+            "close",
+            vec![("item", "1"), ("reason", "done"), ("content", "Done.")],
+        ),
+    ] {
+        let iri = format!("urn:iki:ledger:my-app:{what}");
+        let refused = as_adapter().issue(Verb::Sink, &iri, &args);
+        assert!(
+            matches!(refused, Err(Error::Denied(_))),
+            "{what}: {refused:?}"
+        );
+    }
+    let filed = as_adapter().file("my-app", "Filed by the adapter");
+    assert!(matches!(filed, Err(Error::Denied(_))), "{filed:?}");
+    assert_eq!(as_adapter().items("my-app"), after);
+    let update = json!({ "id": id, "input": { "stateId": "gonk-done" } });
+    let reply = adapter.call().graphql("T3IssueUpdate", update).send();
+    assert_eq!(
+        reply.refusal(),
+        "Through T3, a gonk ledger takes comments and no other change. Make this change on \
+         gonk's own page."
+    );
+    assert_eq!(as_adapter().items("my-app"), after);
+}

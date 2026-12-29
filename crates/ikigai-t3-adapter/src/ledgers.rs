@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::sync::{Mutex, PoisonError};
 
 use crate::codes::{CodeFile, LeftOut, Plan};
-use crate::gonk::{Gonk, GonkError, Inventory, Items, Team};
+use crate::gonk::{Comments, Gonk, GonkError, Inventory, Items, Team, Unwritten};
 use crate::items::{Ask, Item, Page};
 use crate::text::log;
 
@@ -74,7 +74,7 @@ fn no_collision(plan: &Plan) -> Result<(), String> {
     }
 }
 
-impl<I: Inventory + Items> Gonk for Ledgers<I> {
+impl<I: Inventory + Items + Comments> Gonk for Ledgers<I> {
     fn teams(&self) -> Result<Vec<Team>, GonkError> {
         let names = self.names()?;
         let plan = self
@@ -101,6 +101,12 @@ impl<I: Inventory + Items> Items for Ledgers<I> {
     }
 }
 
+impl<I: Inventory + Items + Comments> Comments for Ledgers<I> {
+    fn comment(&self, ledger: &str, item: &str, text: &str) -> Result<(), Unwritten> {
+        self.gonk.comment(ledger, item, text)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -120,6 +126,12 @@ mod tests {
         }
 
         fn item(&self, _: &str, _: &str) -> Result<Option<Item>, GonkError> {
+            unreachable!("these tests list ledgers only")
+        }
+    }
+
+    impl Comments for Fake {
+        fn comment(&self, _: &str, _: &str, _: &str) -> Result<(), Unwritten> {
             unreachable!("these tests list ledgers only")
         }
     }

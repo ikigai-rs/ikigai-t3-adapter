@@ -56,10 +56,18 @@ impl Gonk {
 
     /// Enrolls a client, or replaces its grant, and gives back the folder `client add` made for it.
     pub fn add(&self, name: &str, grants: &[&str]) -> PathBuf {
+        self.add_with(name, grants, &[])
+    }
+
+    /// [`add`](Self::add), with scopes no `--ledger` names, such as the two a comment needs.
+    pub fn add_with(&self, name: &str, grants: &[&str], scopes: &[&str]) -> PathBuf {
         let mut command = self.command();
         command.args(["client", "add", name]);
         for grant in grants {
             command.args(["--ledger", grant]);
+        }
+        for scope in scopes {
+            command.args(["--scope", scope]);
         }
         let added = command
             .arg("--force")

@@ -20,7 +20,7 @@ Adapted from the [ACCESSIBILITY.md template](https://github.com/mgifford/ACCESSI
 | Private channel | [private vulnerability reporting](https://github.com/ikigai-rs/ikigai-t3-adapter/security/advisories/new), for anything security-sensitive |
 | Target | WCAG 2.2 Level AA, for any page or terminal that presents this output |
 | Status | Evaluation in progress. No conformance claim. |
-| Last reviewed | 2026-12-28 |
+| Last reviewed | 2026-12-29 |
 | Next review | when T3 Code's panel has been heard with a screen reader |
 
 ## Commitment
@@ -45,13 +45,27 @@ What T3 Code receives, and shows as the detail of a failure, one sentence each:
 | A key file that could not be read just now | The key file, its path, "could not be read just now", the system's reason, and: Your key may still be good, so try again. | `tests/door.rs` and `tests/program.rs`, exact except the path and the reason |
 | Too many connections | This adapter has 64 connections open, the most it serves at once. Try again in a moment. | `tests/door.rs`, exact |
 | A caller that is not T3: host name, browser, method, path, content type | This adapter does not answer web pages, only T3 Code's server. | `tests/door.rs`, exact |
-| A request that is too large, or is not GraphQL | The request is larger than 64 KiB, the most this adapter reads. | `tests/door.rs`, exact |
+| A request that is too large, or is not GraphQL | The request is larger than 64 KiB, the most this adapter reads, so nothing in it was read or written. A comment must fit in that, with the rest of T3's request. | `tests/door.rs`, exact |
 | A request that was cut off or took too long | The request took longer than 10 seconds to arrive. | none |
 | A query that is too deep, too wide or malformed | The query nests 16 levels deep, and this adapter answers at most 15. | `tests/door.rs`, exact |
 | A query with too many brackets | The query has 401 opening brackets, and this adapter reads at most 128. | `tests/program.rs`, in part |
 | A query whose values nest too deep, or are too many or too long | The query comes to more than 2000 values once its variables are written out. | `tests/program.rs`, exact |
 | A query the schema does not have | This adapter, for T3 Code v0.1.17 and v0.1.18, cannot answer this query: and the GraphQL library's own sentence, which names the field, such as Unknown field "favoriteColor" on type "User". | `tests/operations.rs`, exact for one; in part for a filter |
-| A change to a ledger | gonk ledgers are read-only through T3. Make this change on gonk's own page. | `tests/operations.rs`, exact |
+| A change to a ledger other than a comment | Through T3, a gonk ledger takes comments and no other change. Make this change on gonk's own page. | `tests/operations.rs`, exact |
+| An empty comment | A comment cannot be empty or only spaces, so nothing was written. Write some text first. | `tests/operations.rs`, exact |
+| A comment with no issue | A comment needs the `issueId` of its issue, so nothing was written. | `tests/operations.rs`, exact |
+| A comment on an issue T3 is not shown, or on a comment's id | The issue `MYAPP-99` was not found in the ledgers T3 is shown, so nothing was written. | `tests/operations.rs`, exact |
+| A comment whose issue could not be read | A sentence about gonk from this table, and: The comment was not sent, so nothing was written. | `tests/operations.rs`, exact |
+| A comment that never reached gonk | gonk did not answer at 127.0.0.1:1062. Check that it is running there, then try again. The comment was not sent, so nothing was written. Or another sentence about gonk from this table before the last. | `tests/operations.rs`, exact; `tests/quic.rs`, in part |
+| A second comment in one request | One request writes one comment at most, so the second in this request was not sent. | `tests/operations.rs`, exact |
+| A comment with a grant to read | This program was given read access to the ledger `my-app` and not the right to comment in it, so nothing was written. The section "Allow comments" of ikigai-t3-adapter's README says how to allow it. | `tests/quic.rs`, exact; `tests/real_gonk.rs`, exact, against the released gonk |
+| A comment on an issue gonk no longer has | gonk has no such issue now, so nothing was written. Load the issue again. | `tests/quic.rs`, exact |
+| A comment gonk is too busy for | gonk is too busy to take a comment now, so nothing was written. Try again in 3 seconds. | `tests/quic.rs`, exact |
+| A comment gonk refused for another reason | gonk at 127.0.0.1:1062 refused the comment, so nothing was written. The log where `ikigai-t3-adapter serve` runs has gonk's reason. | `tests/quic.rs`, exact |
+| A comment that was sent, and the connection was lost | The connection to gonk at 127.0.0.1:1062 was lost after the comment was sent, so it may have been written. Load the issue again to see whether it was, before you write it a second time. | `tests/program.rs` and `tests/quic.rs`, exact |
+| A comment that was sent, and gonk did not answer in time | gonk at 127.0.0.1:1062 did not answer after the comment was sent, so it may have been written. Load the issue again to see whether it was, before you write it a second time. Or "gonk did not answer within 15 seconds" before "after". | `tests/quic.rs` and `tests/operations.rs`, exact |
+| A comment that was sent, and gonk answered with an error it does not type | gonk at 127.0.0.1:1062 answered with an error after the comment was sent, so it may have been written. Load the issue again to see whether it was, before you write it a second time. | none |
+| A comment that waited too long for a place to be sent | gonk had no place for the comment within 15 seconds. Try again in a moment. The comment was not sent, so nothing was written. | none |
 | An operation T3 does not send | T3 sent the query `X`, which T3 Code v0.1.17 and v0.1.18 do not send, so this adapter does not answer it. If T3 was updated, update this adapter too. | `tests/operations.rs`, exact |
 | An operation without a name | T3 Code v0.1.17 and v0.1.18 name every operation they send, and this one has no name, so this adapter does not answer it. | `tests/operations.rs`, exact |
 | An issue or comment that is not there, or is in a ledger T3 is not shown | The issue `MYAPP-99` was not found in the ledgers T3 is shown. | `tests/items.rs`, exact |
@@ -91,6 +105,8 @@ What the terminal shows, all of it on standard error except the key, `--help` an
 | The start and `check`, with no codes file | There is no codes file /home/robin/.config/ikigai/t3-adapter/codes.toml, so every ledger gets a new code. If T3 has shown your ledgers before, stop this program and bring the file back first. | `tests/program.rs`, exact |
 | The start without gonk | A sentence about gonk from the table above, gonk's own words after "gonk said:" if it gave any, and: T3's next query tries again. | `tests/program.rs`, in part |
 | A read gonk refused, while it runs | T3's `T3Issues` could not read the ledger `my-app`, because gonk said: and gonk's own words, or "the list of ledgers" for that read | `tests/program.rs`, exact |
+| A comment that was not written, while it runs | T3's `T3CommentCreate` could not comment in the ledger `my-app`, because gonk said: and gonk's own words, never the comment's text | `tests/program.rs`, in part |
+| `check`: whether comments are allowed | Whether gonk lets T3 comment in each of these ledgers cannot be told without writing a comment, which `check` never does. On gonk's machine, `ikigai-gonk client list` shows this certificate's grant. | `tests/program.rs`, exact |
 | A ledger whose name makes no code | `2026` is not shown: its name makes no code, because a code starts with a letter. Give it one with `ikigai-t3-adapter code set 2026 <CODE>`. | `src/codes.rs` and `tests/program.rs`, exact |
 | Ledgers whose names make the same code | `my-app` and `my_app` are not shown: their names make the same code, MYAPP. Give one of them another with `ikigai-t3-adapter code set my-app <CODE>`. | `src/codes.rs` and `tests/program.rs`, exact |
 | A ledger whose code belongs to another | `myapp` is not shown: its name makes the code MYAPP, which belongs to `my-app`. Give it another with `ikigai-t3-adapter code set myapp <CODE>`. | `src/codes.rs`, exact |
@@ -225,6 +241,10 @@ read.
 - 2026-12-28: T3 Code v0.1.18 is named beside v0.1.17. Sentences for an operation T3 sends in a new
   form, the release named before the library's reason a query is not valid, and the words of
   `scripts/t3-check`.
+- 2026-12-29: sentences for a comment written from T3: refused before it is sent, refused by gonk,
+  refused for a grant to read with the README section that allows it, and sent with no answer, which
+  may have been written. The refusal of every other change says that comments work. `check` says it
+  cannot tell whether comments are allowed. The 413 sentence says a comment must fit in it.
 - 2026-12-28, second round: `scripts/t3-check` looks for the read of the setting outside comments and
   says when it does not find the one it knows; T3's lines lose their control characters. The line for
   an operation in a new form says it is refused if it is not valid.

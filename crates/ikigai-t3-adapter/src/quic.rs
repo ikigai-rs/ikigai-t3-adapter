@@ -1,14 +1,15 @@
 //! The connection to gonk: QUIC, with a client certificate that gonk enrolled for this program.
 //!
-//! gonk decides what the certificate may read. This program never uses the owner's socket, which
-//! would carry the owner's whole authority, and it asks for nothing but reads.
+//! gonk decides what the certificate may read, and whether it may comment. This program never uses
+//! the owner's socket, which would carry the owner's whole authority, and it asks for nothing but
+//! reads and comments.
 
 use std::fmt::Display;
 use std::io::{ErrorKind, Read};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use ikigai_core::{ArgRef, Capability, Error, Iri, Request, Verb};
@@ -16,7 +17,7 @@ use ikigai_quic::{Identity, QuicResolver};
 use serde::Deserialize;
 use tokio::sync::Semaphore;
 
-use crate::gonk::{GonkError, Inventory, Items};
+use crate::gonk::{may_have_been_written, Comments, GonkError, Inventory, Items, Unwritten};
 use crate::items::{Ask, Item, Page, Sort, Status, MAX_NUMBER};
 use crate::reads::MAX_READS;
 use crate::text::brief;
@@ -185,7 +186,130 @@ impl QuicGonk {
         })
     }
 
-    /// This is the only place a request to gonk is made, and it is a read.
+    /// Sends one comment, once. Nothing here sends it again, and `ikigai-quic` does not replay a
+    /// streamed call.
+    ///
+    /// Like a read, it has a thread of its own and [`READ_LIMIT`] to end. Whether the comment was
+    /// sent is kept beside the thread: a comment is sent only while somebody waits for it, and one
+    /// that was sent is never said to be unwritten unless gonk said so.
+    fn write(&self, ledger: &str, item: &str, text: &str) -> Result<(), Unwritten> {
+        let until = Instant::now() + self.limit;
+        let place = loop {
+            match Arc::clone(&self.places).try_acquire_owned() {
+                Ok(place) => break place,
+                Err(_) if Instant::now() >= until => return Err(Unwritten::NotSent(self.silent())),
+                Err(_) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        };
+        let iri = Iri::parse(format!("urn:iki:ledger:{ledger}:comment"))
+            .map_err(|e| Unwritten::NotSent(self.answered(&e)))?;
+        // `item` and `content`, and no other argument, whatever the text says.
+        let request = Request::new(Verb::Sink, iri)
+            .with_arg("item", ArgRef::Inline(item.as_bytes().to_vec()))
+            .with_arg("content", ArgRef::Inline(text.as_bytes().to_vec()));
+        let sent = Arc::new(Mutex::new(Sent::No));
+        let (tell, told) = mpsc::channel();
+        let (gonk, ledger, shared) = (self.clone(), ledger.to_string(), Arc::clone(&sent));
+        std::thread::spawn(move || {
+            let _place = place;
+            let connection = match gonk.connect() {
+                Ok(connection) => connection.with_call_timeout(Some(left(until))),
+                Err(why) => return drop(tell.send(Err(Unwritten::NotSent(why)))),
+            };
+            {
+                let mut sent = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                if *sent == Sent::GaveUp || Instant::now() >= until {
+                    *sent = Sent::GaveUp;
+                    return drop(tell.send(Err(Unwritten::NotSent(gonk.silent()))));
+                }
+                *sent = Sent::Yes;
+            }
+            let answer =
+                connection.issue_streamed(request, &Capability::root(), &Default::default(), None);
+            // An answer that began is gonk's word that the comment is written. Its text is not
+            // needed, and dropping it tells gonk to stop sending it.
+            let _ = tell.send(answer.map(drop).map_err(|e| gonk.unwritten(&e, &ledger)));
+        });
+        let gave_up = || {
+            let mut sent = sent.lock().unwrap_or_else(PoisonError::into_inner);
+            if *sent == Sent::Yes {
+                return Unwritten::Unknown(GonkError::new(may_have_been_written(&format!(
+                    "gonk at {} did not answer",
+                    self.address
+                ))));
+            }
+            *sent = Sent::GaveUp;
+            Unwritten::NotSent(self.silent())
+        };
+        match told.recv_timeout(left(until)) {
+            Ok(answer) => answer,
+            Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => Err(gave_up()),
+        }
+    }
+
+    /// gonk's refusal of a comment that was sent, by its kind. Only an answer of gonk's that the
+    /// call was refused is called unwritten. A lost connection, a call that ran out of time, and
+    /// an error gonk does not type may each have come after the write.
+    fn unwritten(&self, e: &Error, ledger: &str) -> Unwritten {
+        let words = Some(e.to_string());
+        let refused = |said: String| {
+            Unwritten::Refused(GonkError {
+                said,
+                gonk: words.clone(),
+            })
+        };
+        match e {
+            Error::Denied(_) => refused(format!(
+                "This program was given read access to the ledger `{ledger}` and not the right to \
+                 comment in it, so nothing was written. The section \"Allow comments\" of \
+                 ikigai-t3-adapter's README says how to allow it."
+            )),
+            Error::NotFound(_) | Error::Gone(_) => refused(
+                "gonk has no such issue now, so nothing was written. Load the issue again."
+                    .to_string(),
+            ),
+            Error::RetryAfter { .. } => refused(format!(
+                "gonk is too busy to take a comment now, so nothing was written. Try again in {}.",
+                match e.retry_after_millis() {
+                    Some(ms) if ms > 1000 => format!("{} seconds", ms.div_ceil(1000)),
+                    Some(_) => "a second".to_string(),
+                    None => "a moment".to_string(),
+                }
+            )),
+            Error::MissingArgument(_)
+            | Error::InvalidArgument { .. }
+            | Error::Conflict(_)
+            | Error::Unresolved(_)
+            | Error::Unsupported { .. }
+            | Error::DepthExceeded { .. }
+            | Error::Refused(_) => refused(format!(
+                "gonk at {} refused the comment, so nothing was written. The log where \
+                 `ikigai-t3-adapter serve` runs has gonk's reason.",
+                self.address
+            )),
+            Error::Timeout(_) => Unwritten::Unknown(GonkError {
+                said: may_have_been_written(&format!("gonk at {} did not answer", self.address)),
+                gonk: words,
+            }),
+            Error::Unavailable(_) | Error::GaveUp { .. } => Unwritten::Unknown(GonkError {
+                said: may_have_been_written(&format!(
+                    "The connection to gonk at {} was lost",
+                    self.address
+                )),
+                gonk: words,
+            }),
+            // Such as an error in making the answer, which comes after the write.
+            _ => Unwritten::Unknown(GonkError {
+                said: may_have_been_written(&format!(
+                    "gonk at {} answered with an error",
+                    self.address
+                )),
+                gonk: words,
+            }),
+        }
+    }
+
+    /// This is the only place a read of gonk is made. [`write`](Self::write) makes the one write.
     fn ask(
         &self,
         connection: &QuicResolver,
@@ -373,6 +497,15 @@ impl Doing {
     }
 }
 
+/// Whether a comment has gone to gonk, as far as the thread that sends it knows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sent {
+    No,
+    Yes,
+    /// Nobody waits any more, so it is not sent.
+    GaveUp,
+}
+
 /// An argument of a read, by its name in gonk.
 type Arg = (&'static str, String);
 
@@ -500,6 +633,12 @@ impl Items for QuicGonk {
         }
         belongs(&answer.item, ledger).map_err(|why| unreadable(&what, why))?;
         Ok(Some(answer.item))
+    }
+}
+
+impl Comments for QuicGonk {
+    fn comment(&self, ledger: &str, item: &str, text: &str) -> Result<(), Unwritten> {
+        self.write(ledger, item, text)
     }
 }
 

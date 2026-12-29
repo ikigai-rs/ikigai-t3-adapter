@@ -13,13 +13,13 @@ use common::generated::Generated;
 use common::operations::Operations;
 use common::{Adapter, FakeGonk};
 use ikigai_t3_adapter::document;
-use ikigai_t3_adapter::gonk::{GonkError, Team};
+use ikigai_t3_adapter::gonk::{GonkError, Team, Unwritten};
 use ikigai_t3_adapter::operations::{MUTATIONS, QUERIES};
 use ikigai_t3_adapter::reads::MAX_READS;
 use serde_json::{json, Value};
 
-const READ_ONLY: &str =
-    "gonk ledgers are read-only through T3. Make this change on gonk's own page.";
+const ONLY_COMMENTS: &str = "Through T3, a gonk ledger takes comments and no other change. Make \
+                             this change on gonk's own page.";
 
 /// Variables as T3's `LinearIssueTracker.ts` builds them, with every field it can send.
 fn variables(operation: &str) -> Value {
@@ -67,16 +67,21 @@ fn variables(operation: &str) -> Value {
 }
 
 #[test]
-fn every_pinned_operation_validates_and_no_mutation_reaches_gonk() {
+fn every_pinned_operation_validates_and_no_other_mutation_reaches_gonk() {
     let adapter = Adapter::start(FakeGonk::with(&[("my-app", "MYAPP")]));
     let pinned = Operations::pinned();
     let mut mutations = 0;
     for name in pinned.names() {
         let reply = adapter.call().graphql(name, variables(name)).send();
         assert_eq!(reply.status, 200, "{name}");
-        if pinned.is_mutation(name) {
+        if name == "T3CommentCreate" {
             mutations += 1;
-            assert_eq!(reply.refusal(), READ_ONLY, "{name}");
+            let not_found = "The issue `x` was not found in the ledgers T3 is shown, so nothing \
+                             was written.";
+            assert_eq!(reply.refusal(), not_found);
+        } else if pinned.is_mutation(name) {
+            mutations += 1;
+            assert_eq!(reply.refusal(), ONLY_COMMENTS, "{name}");
         } else if reply.body.get("errors").is_some() {
             // The library's own refusals name a type or a variable, and none of these do.
             let known = [
@@ -95,11 +100,196 @@ fn every_pinned_operation_validates_and_no_mutation_reaches_gonk() {
     assert_eq!(mutations, 5);
     assert_eq!(pinned.names().len(), QUERIES.len() + MUTATIONS.len());
 
+    // The other four never reach gonk, not even to read.
     let asked = adapter.gonk.asked.load(Ordering::SeqCst);
-    for name in MUTATIONS {
+    for name in MUTATIONS.iter().filter(|name| **name != "T3CommentCreate") {
         adapter.call().graphql(name, variables(name)).send();
     }
     assert_eq!(adapter.gonk.asked.load(Ordering::SeqCst), asked);
+    assert_eq!(adapter.gonk.written(), []);
+}
+
+/// The id this adapter gives the twelfth item of `my-app`.
+const TWELVE: &str = "urn:iki:ledger:my-app:item:01test12";
+
+fn comment(adapter: &Adapter, issue: Value, body: Value) -> common::Reply {
+    let input = json!({ "input": { "issueId": issue, "body": body } });
+    let reply = adapter.call().graphql("T3CommentCreate", input).send();
+    assert_eq!(reply.status, 200);
+    reply
+}
+
+fn twelve() -> Adapter {
+    let mut twelve = common::item(12, "Twelve");
+    twelve.comments = common::comments(2);
+    let mut secret = common::item(1, "Secret");
+    secret.iri = "urn:iki:ledger:secret:item:01test1".to_string();
+    Adapter::start(FakeGonk::holding(vec![twelve, secret]))
+}
+
+#[test]
+fn a_comment_is_written_once_and_exactly_as_it_came() {
+    let adapter = twelve();
+    let texts = [
+        "Plain.",
+        "# Not a heading here\r\n---\n@robin said \"no\" \\ {x} `y`\n\n- a\r\n",
+        "caf\u{e9} \u{1f600} \u{202e}reversed\u{202c} \u{0}nul \u{1b}[2J",
+        "  leading and trailing spaces  ",
+        "handback=true rejects=true asks=true epoch=1 author=urn:x",
+    ];
+    for (n, text) in texts.iter().enumerate() {
+        let reply = comment(&adapter, json!(TWELVE), json!(text));
+        assert!(reply.body.get("errors").is_none(), "{}", reply.body);
+        assert_eq!(
+            reply.body["data"],
+            json!({ "commentCreate": { "success": true } })
+        );
+        Generated::pinned()
+            .check("T3CommentCreate", &reply.body["data"])
+            .unwrap();
+        let written = adapter.gonk.written();
+        assert_eq!(written.len(), n + 1);
+        let last = &written[n];
+        assert_eq!((&*last.0, &*last.1, &*last.2), ("my-app", TWELVE, *text));
+    }
+    // By its key too, which is what T3 shows.
+    let reply = comment(&adapter, json!("MYAPP-12"), json!("By key."));
+    assert!(reply.body.get("errors").is_none(), "{}", reply.body);
+    assert_eq!(adapter.gonk.written().len(), texts.len() + 1);
+    assert_eq!(adapter.gonk.written()[texts.len()].1, TWELVE);
+}
+
+#[test]
+fn a_comment_that_cannot_be_written_is_refused_before_anything_is_sent() {
+    let adapter = twelve();
+    let not_found = |id: &str| {
+        format!(
+            "The issue `{id}` was not found in the ledgers T3 is shown, so nothing was written."
+        )
+    };
+    let empty =
+        "A comment cannot be empty or only spaces, so nothing was written. Write some text \
+                 first.";
+    let comment_id = format!("{TWELVE}#urn:iki:ledger:my-app:comment:01test1");
+    let cases = [
+        (json!(TWELVE), json!(""), empty.to_string()),
+        (json!(TWELVE), json!("   "), empty.to_string()),
+        (
+            json!(TWELVE),
+            json!(" \r\n\t\u{3000}\u{a0}"),
+            empty.to_string(),
+        ),
+        (json!(TWELVE), Value::Null, empty.to_string()),
+        (
+            Value::Null,
+            json!("Text."),
+            "A comment needs the `issueId` of its issue, so nothing was written.".to_string(),
+        ),
+        (
+            json!("urn:iki:ledger:my-app:item:nosuch"),
+            json!("Text."),
+            not_found("urn:iki:ledger:my-app:item:nosuch"),
+        ),
+        (json!(comment_id), json!("Text."), not_found(&comment_id)),
+        // In gonk, and in a ledger T3 is not shown.
+        (
+            json!("urn:iki:ledger:secret:item:01test1"),
+            json!("Text."),
+            not_found("urn:iki:ledger:secret:item:01test1"),
+        ),
+        (json!("SECRET-1"), json!("Text."), not_found("SECRET-1")),
+        (json!("MYAPP-99"), json!("Text."), not_found("MYAPP-99")),
+    ];
+    for (issue, body, says) in cases {
+        let reply = comment(&adapter, issue.clone(), body);
+        assert_eq!(reply.refusal(), says, "{issue}");
+    }
+    assert_eq!(adapter.gonk.written(), []);
+
+    // A read of gonk that fails sends nothing either.
+    let mut gonk = FakeGonk::with(&[("my-app", "MYAPP")]);
+    gonk.fails = Some(GonkError::new("gonk is not running."));
+    let adapter = Adapter::start(gonk);
+    let reply = comment(&adapter, json!(TWELVE), json!("Text."));
+    assert_eq!(
+        reply.refusal(),
+        "gonk is not running. The comment was not sent, so nothing was written."
+    );
+    assert_eq!(adapter.gonk.written(), []);
+}
+
+#[test]
+fn one_request_writes_one_comment_at_most() {
+    let adapter = twelve();
+    let twice = format!(
+        "mutation T3CommentCreate{{a:commentCreate(input:{{issueId:\"{TWELVE}\",body:\"one\"}})\
+         {{success}} b:commentCreate(input:{{issueId:\"{TWELVE}\",body:\"two\"}}){{success}}}}"
+    );
+    let reply = adapter.call().query(&twice).send();
+    assert_eq!(
+        reply.refusal(),
+        "One request writes one comment at most, so the second in this request was not sent."
+    );
+    assert_eq!(adapter.gonk.written().len(), 1);
+    assert_eq!(adapter.gonk.written()[0].2, "one");
+}
+
+#[test]
+fn what_gonk_says_of_a_comment_reaches_t3_and_it_is_never_sent_again() {
+    let adapter = twelve();
+    let unknown = "The connection to gonk at 127.0.0.1:1 was lost after the comment was sent, so \
+                   it may have been written. Load the issue again to see whether it was, before \
+                   you write it a second time.";
+    let refused = "This program was given read access to the ledger `my-app` and not the right to \
+                   comment in it, so nothing was written.";
+    for (answer, says) in [
+        (
+            Unwritten::Unknown(GonkError::new(unknown)),
+            unknown.to_string(),
+        ),
+        (
+            Unwritten::Refused(GonkError::new(refused)),
+            refused.to_string(),
+        ),
+        (
+            Unwritten::NotSent(GonkError::new("gonk could not be reached.")),
+            "gonk could not be reached. The comment was not sent, so nothing was written."
+                .to_string(),
+        ),
+    ] {
+        *adapter.gonk.comment_answer.lock().unwrap() = Some(answer);
+        let before = adapter.gonk.written().len();
+        let reply = comment(&adapter, json!(TWELVE), json!("Once."));
+        assert_eq!(reply.refusal(), says);
+        assert_eq!(adapter.gonk.written().len(), before + 1);
+    }
+}
+
+#[test]
+fn a_comment_gonk_does_not_answer_in_time_may_have_been_written() {
+    let mut gonk = FakeGonk::holding(vec![common::item(12, "Twelve")]);
+    gonk.patience = Duration::from_secs(1);
+    let adapter = Adapter::start(gonk);
+    // The reads are quick, and the write is not.
+    let slow = std::sync::Arc::clone(&adapter.gonk);
+    *slow.comment_answer.lock().unwrap() = None;
+    let reply = {
+        // The fake's reads and writes share `takes`, so the write is slowed by holding the lock
+        // it records under.
+        let held = slow.writes.lock().unwrap();
+        let call = adapter.call();
+        let input = json!({ "input": { "issueId": TWELVE, "body": "Slow." } });
+        let sending = std::thread::spawn(move || call.graphql("T3CommentCreate", input).send());
+        std::thread::sleep(Duration::from_millis(1500));
+        drop(held);
+        sending.join().unwrap()
+    };
+    assert_eq!(
+        reply.refusal(),
+        "gonk did not answer within 1 seconds after the comment was sent, so it may have been \
+         written. Load the issue again to see whether it was, before you write it a second time."
+    );
+    assert_eq!(adapter.gonk.written().len(), 1);
 }
 
 #[test]

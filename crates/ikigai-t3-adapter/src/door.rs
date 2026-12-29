@@ -348,7 +348,8 @@ async fn read(body: Incoming) -> Result<Bytes, Refusal> {
         Refusal(
             StatusCode::PAYLOAD_TOO_LARGE,
             format!(
-                "The request is larger than {} KiB, the most this adapter reads.",
+                "The request is larger than {} KiB, the most this adapter reads, so nothing in it \
+                 was read or written. A comment must fit in that, with the rest of T3's request.",
                 MAX_BODY / 1024
             ),
         )

@@ -17,14 +17,23 @@ use serde::{Deserialize, Serialize};
 use crate::cursor;
 use crate::drift::Validation;
 use crate::filter::{self, Wanted};
-use crate::gonk::{Gonk, GonkError, Team as GonkTeam};
+use crate::gonk::{Gonk, GonkError, Team as GonkTeam, NOT_SENT};
 use crate::items::{Item, Sort, Status, MAX_NUMBER};
+use crate::reads::ONE_COMMENT;
 use crate::reads::{About, Asked, Charge, Reads, FIELD, PATIENCE};
 use crate::text::brief;
 
-/// Answers every mutation.
-pub const READ_ONLY: &str =
-    "gonk ledgers are read-only through T3. Make this change on gonk's own page.";
+/// Answers every mutation but a comment.
+pub const ONLY_COMMENTS: &str =
+    "Through T3, a gonk ledger takes comments and no other change. Make this change on gonk's own \
+     page.";
+
+/// Answers a comment with no text in it.
+pub const EMPTY_COMMENT: &str =
+    "A comment cannot be empty or only spaces, so nothing was written. Write some text first.";
+
+/// Answers a comment that names no issue.
+const NO_ISSUE: &str = "A comment needs the `issueId` of its issue, so nothing was written.";
 
 /// Answers a page that cannot be found again.
 const NO_CURSOR: &str = "This list cannot be continued: the cursor is not one this adapter gave \
@@ -72,8 +81,8 @@ pub fn schema_with_patience(gonk: Arc<dyn Gonk>, site: Site, patience: Duration)
         .finish()
 }
 
-fn read_only<T>() -> Result<T> {
-    Err(Error::new(READ_ONLY))
+fn only_comments<T>() -> Result<T> {
+    Err(Error::new(ONLY_COMMENTS))
 }
 
 fn said(why: GonkError) -> Error {
@@ -330,27 +339,52 @@ pub struct Mutation;
 impl Mutation {
     async fn issue_create(&self, input: IssueCreateInput) -> Result<IssuePayload> {
         let _ = input;
-        read_only()
+        only_comments()
     }
 
     async fn issue_update(&self, id: String, input: IssueUpdateInput) -> Result<IssuePayload> {
         let _ = (id, input);
-        read_only()
+        only_comments()
     }
 
-    async fn comment_create(&self, input: CommentCreateInput) -> Result<CommentPayload> {
-        let _ = input;
-        read_only()
+    /// The one write. The text is sent as it came, and only to an issue T3 is shown.
+    async fn comment_create(
+        &self,
+        ctx: &Context<'_>,
+        input: CommentCreateInput,
+    ) -> Result<CommentPayload> {
+        let asked = ctx.data::<Asked>()?;
+        if asked.has_commented() {
+            return Err(Error::new(ONE_COMMENT));
+        }
+        let id = input.issue_id.ok_or_else(|| Error::new(NO_ISSUE))?;
+        let text = input.body.unwrap_or_default();
+        if text.trim().is_empty() {
+            return Err(Error::new(EMPTY_COMMENT));
+        }
+        let not_sent = |e: Error| Error::new(format!("{} {NOT_SENT}", e.message));
+        let Some(issue) = look(ctx, &id).await.map_err(not_sent)? else {
+            return Err(Error::new(format!(
+                "The issue `{}` was not found in the ledgers T3 is shown, so nothing was written.",
+                brief(&id)
+            )));
+        };
+        let reads = ctx.data::<Reads>()?;
+        let (ledger, item) = (&issue.team.ledger, &issue.item.iri);
+        match asked.comment(reads, ledger, item, &text).await {
+            Ok(()) => Ok(CommentPayload { success: true }),
+            Err(why) => Err(Error::new(why.said())),
+        }
     }
 
     async fn reaction_create(&self, input: ReactionCreateInput) -> Result<ReactionPayload> {
         let _ = input;
-        read_only()
+        only_comments()
     }
 
     async fn reaction_delete(&self, id: String) -> Result<DeletePayload> {
         let _ = id;
-        read_only()
+        only_comments()
     }
 }
 
