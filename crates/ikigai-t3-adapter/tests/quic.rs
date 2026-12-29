@@ -6,8 +6,9 @@ use std::net::UdpSocket;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use common::gonk_door::{write_bundle, Answer, GonkDoor};
-use ikigai_t3_adapter::gonk::{GonkError, Inventory, Items};
+use common::gonk_door::{write_bundle, Answer, GonkDoor, Write};
+use ikigai_core::Error;
+use ikigai_t3_adapter::gonk::{Comments, GonkError, Inventory, Items, Unwritten};
 use ikigai_t3_adapter::items::{Ask, Sort, Status};
 use ikigai_t3_adapter::quic::{QuicGonk, MAX_ANSWER, READ_LIMIT};
 use ikigai_t3_adapter::reads::MAX_READS;
@@ -544,4 +545,124 @@ fn a_connection_lost_during_an_answer_is_said_in_words() {
         )
     );
     assert!(lost.gonk.is_some(), "{lost:?}");
+}
+
+const ITEM: &str = "urn:iki:ledger:my-app:item:01test12";
+
+fn written(door: &GonkDoor) -> Vec<Vec<String>> {
+    door.written()
+}
+
+#[test]
+fn a_comment_is_one_sink_of_its_item_and_its_text_and_nothing_else() {
+    let scene = scene(Answer::NotFound);
+    let text = "# Title\r\n---\n@robin \"q\" \\ \u{1f600} handback=true";
+    assert_eq!(scene.gonk.comment("my-app", ITEM, text), Ok(()));
+    assert_eq!(
+        written(&scene.door),
+        [vec![
+            "urn:iki:ledger:my-app:comment".to_string(),
+            format!("content={text}"),
+            format!("item={ITEM}"),
+        ]]
+    );
+    // It is no read.
+    assert_eq!(scene.door.asked(), 0);
+}
+
+#[test]
+fn a_comment_gonk_refuses_says_that_nothing_was_written() {
+    let scene = scene(Answer::NotFound);
+    let refused = |error: fn() -> Error| {
+        *scene.door.write.lock().unwrap() = Write::Refuses(error);
+        match scene.gonk.comment("my-app", ITEM, "Text.") {
+            Err(Unwritten::Refused(why)) => {
+                assert!(why.gonk.is_some(), "{why:?}");
+                why.said
+            }
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(
+        refused(|| Error::Denied("no comment grant".into())),
+        "This program was given read access to the ledger `my-app` and not the right to comment \
+         in it, so nothing was written. The section \"Allow comments\" of ikigai-t3-adapter's \
+         README says how to allow it."
+    );
+    assert_eq!(
+        refused(|| Error::NotFound("no item".into())),
+        "gonk has no such issue now, so nothing was written. Load the issue again."
+    );
+    let address = scene.door.address;
+    assert_eq!(
+        refused(|| Error::InvalidArgument {
+            name: "content".into(),
+            detail: "no".into()
+        }),
+        format!(
+            "gonk at {address} refused the comment, so nothing was written. The log where \
+             `ikigai-t3-adapter serve` runs has gonk's reason."
+        )
+    );
+    assert_eq!(
+        refused(|| Error::RetryAfter {
+            delay: Some(Duration::from_secs(3)),
+            detail: String::new()
+        }),
+        "gonk is too busy to take a comment now, so nothing was written. Try again in 3 seconds."
+    );
+    // Each was sent once.
+    assert_eq!(written(&scene.door).len(), 4);
+}
+
+/// The time runs out, or the connection is cut, after the comment was sent: nobody knows.
+#[test]
+fn a_comment_sent_without_an_answer_may_have_been_written() {
+    let scene = scene_within(Answer::NotFound, Duration::from_millis(800));
+    let maybe = |what: &str| {
+        format!(
+            "{what} after the comment was sent, so it may have been written. Load the issue again \
+             to see whether it was, before you write it a second time."
+        )
+    };
+    let address = scene.door.address;
+    *scene.door.write.lock().unwrap() = Write::Silence(Duration::from_secs(20));
+    let silent = scene.gonk.comment("my-app", ITEM, "Text.");
+    let Err(Unwritten::Unknown(why)) = silent else {
+        panic!("{silent:?}")
+    };
+    assert_eq!(
+        why.said,
+        maybe(&format!("gonk at {address} did not answer"))
+    );
+    assert_eq!(written(&scene.door).len(), 1);
+
+    // Cut while gonk has it, well inside the limit.
+    let mut scene = self::scene(Answer::NotFound);
+    let address = scene.door.address;
+    *scene.door.write.lock().unwrap() = Write::Silence(Duration::from_secs(20));
+    let gonk = scene.gonk.clone();
+    let writing = std::thread::spawn(move || gonk.comment("my-app", ITEM, "Cut."));
+    while written(&scene.door).is_empty() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    scene.door.stop();
+    let cut = writing.join().unwrap();
+    let Err(Unwritten::Unknown(why)) = cut else {
+        panic!("{cut:?}")
+    };
+    assert_eq!(
+        why.said,
+        maybe(&format!("The connection to gonk at {address} was lost"))
+    );
+    assert!(why.gonk.is_some(), "{why:?}");
+    assert_eq!(written(&scene.door).len(), 1);
+
+    // And a gonk that is not there was never sent anything.
+    let down = scene.gonk.comment("my-app", ITEM, "Never.");
+    let Err(Unwritten::NotSent(why)) = down else {
+        panic!("{down:?}")
+    };
+    assert!(why.said.contains(&address.to_string()), "{why:?}");
+    assert_eq!(written(&scene.door).len(), 1);
 }

@@ -15,7 +15,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use ikigai_t3_adapter::door::Door;
-use ikigai_t3_adapter::gonk::{Gonk, GonkError, Items, Team};
+use ikigai_t3_adapter::gonk::{Comments, Gonk, GonkError, Items, Team, Unwritten};
 use ikigai_t3_adapter::items::{Ask, Claim, Comment, Item, Page, Sort, Status};
 use ikigai_t3_adapter::key::KeyFile;
 use ikigai_t3_adapter::quic::READ_LIMIT;
@@ -52,6 +52,11 @@ pub struct FakeGonk {
     /// Reads going on now, and the most there were at once.
     pub reading: AtomicUsize,
     pub most: AtomicUsize,
+    /// Every comment written, as `(ledger, item, text)`, in order. A test that counts writes counts
+    /// these: nothing else in the trait writes.
+    pub writes: Mutex<Vec<(String, String, String)>>,
+    /// How a comment is answered, once it is recorded. `None` is written.
+    pub comment_answer: Mutex<Option<Unwritten>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -144,6 +149,8 @@ impl FakeGonk {
             patience: PATIENCE,
             reading: AtomicUsize::new(0),
             most: AtomicUsize::new(0),
+            writes: Mutex::default(),
+            comment_answer: Mutex::default(),
         }
     }
 }
@@ -209,6 +216,24 @@ impl Items for FakeGonk {
         let mut items = items.iter().filter(|item| item.iri.starts_with(&ours));
         let found = items.find(|item| item.iri == iri || item.number.to_string() == id);
         Ok(found.cloned())
+    }
+}
+
+impl Comments for FakeGonk {
+    fn comment(&self, ledger: &str, item: &str, text: &str) -> Result<(), Unwritten> {
+        let write = (ledger.to_string(), item.to_string(), text.to_string());
+        self.writes.lock().unwrap().push(write);
+        match self.comment_answer.lock().unwrap().clone() {
+            None => Ok(()),
+            Some(why) => Err(why),
+        }
+    }
+}
+
+impl FakeGonk {
+    /// The comments written so far.
+    pub fn written(&self) -> Vec<(String, String, String)> {
+        self.writes.lock().unwrap().clone()
     }
 }
 

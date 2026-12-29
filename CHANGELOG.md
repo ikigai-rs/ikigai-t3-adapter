@@ -5,6 +5,15 @@ that carries it.
 
 ## Unreleased
 
+- A comment can be written on an item from T3's Issues panel, in a ledger whose grant allows it.
+  It is the only change T3 can make; every other change is still refused, and the sentence now says
+  that comments work and the rest is done on gonk's page. The text goes to gonk exactly as written,
+  with the item and nothing else, once, and never again. T3 is told when nothing was written, and
+  when the connection was lost after the comment was sent, so that it may have been written. A
+  certificate enrolled to read, as every one so far, goes on working: a comment is refused with a
+  sentence that names the README's "Allow comments" section. Nothing changes until the grant does.
+- `check` says that it cannot tell whether comments are allowed, because gonk has no read that says
+  so. The refusal of a request over 64 KiB says that a comment must fit in it.
 - T3 Code `v0.1.18` is supported beside `v0.1.17`: it sends the same queries. Every sentence that
   names a release names both.
 - When T3 sends one of its operations in a form neither release sends, it is answered while it is

@@ -7,7 +7,7 @@ use std::process::{Child, Command};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use common::gonk_door::{write_bundle, Answer, GonkDoor};
+use common::gonk_door::{write_bundle, Answer, GonkDoor, Write};
 use common::program::{configure, key_new, listening, program, run, text, Serving, LAST};
 use common::{connect, Call, Reply};
 use ikigai_t3_adapter::document::{MAX_BRACKETS, MAX_TEXT, MAX_VALUES, MAX_VALUE_DEPTH};
@@ -131,7 +131,7 @@ fn a_port_in_use_and_an_unknown_command_are_said_in_words() {
     assert_eq!(unknown.status.code(), Some(2));
     let said = text(&unknown.stderr);
     let start =
-        "`start` is not a command.\n\nShows gonk ledgers in T3 Code's Issues panel, read-only.\n";
+        "`start` is not a command.\n\nShows gonk ledgers in T3 Code's Issues panel, where the only change is a comment.\n";
     assert!(said.starts_with(start), "{said}");
 }
 
@@ -203,8 +203,12 @@ fn check_says_the_same_and_changes_nothing() {
             "T3 shows the ledger `my-app` as MYAPP.",
             "`2026` is not shown: its name makes no code, because a code starts with a letter. \
              Give it one with `ikigai-t3-adapter code set 2026 <CODE>`.",
+            "Whether gonk lets T3 comment in each of these ledgers cannot be told without writing \
+             a comment, which `check` never does. On gonk's machine, `ikigai-gonk client list` \
+             shows this certificate's grant.",
         ]
     );
+    assert!(gonk.written().is_empty());
     assert!(good.stdout.is_empty());
     no_secret(&said, home.path(), None);
     assert!(!codes.exists());
@@ -618,7 +622,9 @@ fn variables_that_nest_or_multiply_are_refused_before_they_are_written_out() {
     // What T3 does send still arrives: a long description, and values as deep as the bound.
     let description = json!({ "id": "MYAPP-12", "input": { "description": "x".repeat(60_000) } });
     let reply = serving.call().graphql("T3IssueUpdate", description).send();
-    let read_only = "gonk ledgers are read-only through T3. Make this change on gonk's own page.";
+    let read_only =
+        "Through T3, a gonk ledger takes comments and no other change. Make this change \
+                     on gonk's own page.";
     assert_eq!(reply.refusal(), read_only);
     let deepest = issues(
         &around(MAX_VALUE_DEPTH / 2, "$f"),
@@ -687,7 +693,50 @@ fn items(unreadable: usize) -> Answer {
         ("urn:iki:ledger:ledgers", ledgers.to_string()),
         ("urn:iki:ledger:my-app:items", list.to_string()),
         ("urn:iki:ledger:my-app:item:1", one.to_string()),
+        ("urn:iki:ledger:my-app:item:01test1", one.to_string()),
     ])
+}
+
+/// The connection to gonk is cut after the comment was sent: one write, and T3 is told that it
+/// may have been written. The text is not in the log.
+#[test]
+fn a_comment_cut_off_after_it_was_sent_may_have_been_written() {
+    let home = tempfile::tempdir().unwrap();
+    let mut serving = Serving::over(home.path(), GonkDoor::open(items(0)));
+    let address = serving.gonk.address;
+    *serving.gonk.write.lock().unwrap() = Write::Silence(Duration::from_secs(20));
+    let text = "A secret plan \u{1f600}";
+    let input =
+        json!({ "input": { "issueId": "urn:iki:ledger:my-app:item:01test1", "body": text } });
+    let call = serving.call().graphql("T3CommentCreate", input);
+    let sending = std::thread::spawn(move || call.send());
+    while serving.gonk.written().is_empty() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    serving.gonk.stop();
+    let reply = sending.join().unwrap();
+    assert_eq!(reply.status, 200);
+    assert_eq!(
+        reply.refusal(),
+        format!(
+            "The connection to gonk at {address} was lost after the comment was sent, so it may \
+             have been written. Load the issue again to see whether it was, before you write it a \
+             second time."
+        )
+    );
+    assert_eq!(serving.gonk.written().len(), 1);
+    let said = serving.later.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(
+        said.starts_with(
+            "T3's `T3CommentCreate` could not comment in the ledger `my-app`, because gonk said: "
+        ),
+        "{said}"
+    );
+    assert!(!said.contains("secret"), "{said}");
+    // It is not sent again, by this program, when gonk is back.
+    serving.gonk.start();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(serving.gonk.written().len(), 1);
 }
 
 #[test]

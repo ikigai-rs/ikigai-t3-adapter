@@ -1,11 +1,12 @@
 # Working in this repository
 
-`ikigai-t3-adapter` answers T3 Code's Linear queries from gonk's ledgers, read-only, on the user's
-machine. These rules are for every agent and every person working here. `CLAUDE.md` is a link to
+`ikigai-t3-adapter` answers T3 Code's Linear queries from gonk's ledgers, on the user's machine, and
+writes nothing but a comment. These rules are for every agent and every person working here. `CLAUDE.md` is a link to
 this file.
 
-- **It is read-only.** The `Gonk` trait has no write and gets none. Every mutation answers the
-  read-only sentence.
+- **The only write is a comment.** The `Gonk` trait has that one write, `Comments::comment`, and
+  gets no other. It sends `item` and `content` and nothing else, once, and never again. Every other
+  mutation answers the sentence that only comments are taken, and reaches gonk not at all.
 - **One T3 release is supported**, named by `SUPPORTED_T3`. Its query file and generated types are
   copied under `crates/ikigai-t3-adapter/tests/t3/`. Read T3's source to settle a question about
   T3. Never run its code, and never open an issue, pull request or comment there.

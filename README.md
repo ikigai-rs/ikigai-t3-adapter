@@ -1,7 +1,9 @@
 # ikigai-t3-adapter
 
 Shows [gonk](https://github.com/ikigai-rs/ikigai-gonk) ledgers in the Issues panel of
-[T3 Code](https://github.com/pingdotgg/t3code), read-only, with no change to T3 and none to gonk.
+[T3 Code](https://github.com/pingdotgg/t3code), with no change to T3 and none to gonk. It reads, and
+the only thing it writes is a comment, in a ledger whose grant allows it; see
+[Allow comments](#allow-comments). Every other change is made on gonk's own page.
 
 ## If T3 says "Linear rejected the API key"
 
@@ -26,14 +28,16 @@ If a new key is rejected too, it is the first or the last, and another key will 
 and `v0.1.18`, which send the same queries. It is not released yet, so you build it with cargo.
 
 On 2026-12-26 a person used it with T3 Code `v0.1.17`: T3 connected, the issue list loaded and items
-opened. Nobody has run it with `v0.1.18` yet. These have not been tried in T3 itself:
+opened. On 2026-12-29 a person used it with T3 Code `v0.1.17` again, found that it worked, and saw a
+change refused. Nobody has run it with `v0.1.18` yet. These have not been tried in T3 itself:
 
 - a search by an item's number
 - a second page of a list
 - the order of comments past the newest 50
-- the refusal of an edit
 - starting a thread from an item
 - using T3 with the keyboard alone
+- writing a comment from T3, which this version adds: it is tested against the real gonk, and not
+  yet in T3's panel
 
 ## How it works
 
@@ -166,6 +170,55 @@ the command palette, and "t3 command" under Settings, About.
 gonk may be stopped and started at any time. While it is down, T3 shows a sentence that says so, and
 the next query after it is back is answered.
 
+## Allow comments
+
+With the steps above, T3 reads and writes nothing: a comment written in T3 is refused with a
+sentence that says this program was given read access to the ledger, and that nothing was written.
+To let T3 comment in a ledger, give the grant two more scopes for it, on gonk's machine:
+
+```sh
+ikigai-gonk client add t3-adapter --ledger my-app=read \
+  --scope urn:cap:ledger:comment:my-app \
+  --scope urn:cap:store:write:graph:urn:iki:ledger:graph:my-app
+```
+
+- That grant can comment in `my-app`, and cannot claim, close, file or edit there.
+- A grant that exists already needs `--force`, which writes the whole new list: name every ledger
+  again, with `=read`, and the two scopes for each ledger T3 may comment in. `--print` shows the
+  result and writes nothing.
+- gonk reads a changed grant at the next connection, and this program opens one for each request, so
+  nothing needs a restart.
+
+`ikigai-t3-adapter check` cannot tell whether comments are allowed, because gonk has no read that
+says so, and `check` never writes a comment to find out. `ikigai-gonk client list` shows the grant.
+
+**Whose name.** A comment from T3 is written by this program, not by the person at T3: gonk stamps
+it with the certificate this program signs in with, as `urn:iki:host:gonk:client:` and the
+certificate's fingerprint, and `ikigai-gonk client list` gives the name it was enrolled under.
+Anyone who can type into that T3 writes under that one name. So enroll it under a name that says
+who and where, such as `t3-dana-laptop`, and give each person and machine their own:
+
+```sh
+ikigai-gonk client add t3-dana-laptop --ledger my-app=read \
+  --scope urn:cap:ledger:comment:my-app \
+  --scope urn:cap:store:write:graph:urn:iki:ledger:graph:my-app
+```
+
+and point `t3-adapter.cert-dir` at the folder `gonk/quic/clients/t3-dana-laptop`.
+
+**What a comment is sent as.** The text goes to gonk exactly as it was written: its line endings,
+a leading `#`, `@` or `---`, quotes and backslashes. gonk is sent the item and the text and nothing
+else, so no text can hand an item back, ask a question or claim another author. A comment that is
+empty or only spaces is refused. A request is at most 64 KiB, so a comment must fit in that with the
+rest of T3's request. The text is never written to the log.
+
+**Sent once.** This program sends a comment once and never again. If gonk refuses it, or it is never
+sent, T3 says that nothing was written. If the connection is lost, or gonk does not answer in time,
+after the comment was sent, nobody knows whether gonk wrote it: T3 says that it may have been
+written. Load the issue again to see before you write it a second time.
+
+To stop comments, run `client add` again with `--force` and without the two scopes.
+
 ## What T3 shows
 
 | In T3 | In gonk |
@@ -294,7 +347,10 @@ A new T3 release may change its queries, or stop reading `T3CODE_LINEAR_API_URL`
 
 ## What does not work
 
-- Every change from T3 is refused: ledgers are read-only here.
+- The only change T3 can make is a comment, and only where the grant allows it. Every other change
+  is refused, and is made on gonk's own page.
+- A comment from T3 carries this program's name in gonk, not the person's. See
+  [Allow comments](#allow-comments).
 - An item's closing date, its history, reactions and attachments are empty, because gonk has none
   of them to give.
 - T3's assignee picker is empty, and lists cannot be filtered by author or by who was mentioned.
@@ -306,7 +362,7 @@ A new T3 release may change its queries, or stop reading `T3CODE_LINEAR_API_URL`
 |---|---|
 | `ikigai-t3-adapter key new` | Makes a key and prints it once. Any earlier key stops working at once. |
 | `ikigai-t3-adapter serve` | Answers T3 until you stop it. |
-| `ikigai-t3-adapter check` | Says which gonk, certificate, ledgers and codes `serve` would use. Changes nothing, and fails if gonk cannot be read. |
+| `ikigai-t3-adapter check` | Says which gonk, certificate, ledgers and codes `serve` would use, and that whether comments are allowed cannot be told without writing one. Changes nothing, and fails if gonk cannot be read. |
 | `ikigai-t3-adapter code set <ledger> <CODE>` | Gives a ledger its code. gonk must list the ledger. |
 
 `key new` writes only the key to standard output, so `ikigai-t3-adapter key new | pbcopy` puts it
@@ -345,9 +401,12 @@ nothing is closed after 10 seconds.
 It answers only the 12 operations T3 `v0.1.17` and `v0.1.18` send, by their names. It makes at most three reads of
 gonk for one request, waits 15 seconds for them together, and sends an answer of at most 4 MiB.
 
-Every change T3 asks for is refused: ledgers are read-only here. gonk would refuse it too, because
-the certificate is enrolled to read. This program never uses gonk's own socket, which carries the
-owner's whole authority.
+Every change T3 asks for but a comment is refused, and reaches gonk not at all: through T3 a ledger
+takes comments, and the rest is done on gonk's own page. gonk would refuse those changes too,
+because the certificate is enrolled to read and, at most, to comment. A comment is written only to an
+issue of a ledger T3 is shown, one at most for each request, and gonk refuses it unless the grant
+allows comments there. This program never uses gonk's own socket, which carries the owner's whole
+authority.
 
 It accepts only the gonk whose certificate is in the folder. If gonk gets a new certificate, copy its
 `server.crt` there again.
@@ -366,6 +425,14 @@ misbehaves:
 
 The key itself is not stored. `t3-adapter/key.json` in the config home, readable by you alone,
 holds its SHA-256 and its expiry.
+
+**What the key allows.** The key in T3 lets whoever presents it, on this machine, read what the
+grant reads and, where the grant allows comments, write comments as this program. Everything else
+about it is as before: it is accepted only on `127.0.0.1`, from something that is not a browser, for
+90 days, and a new one replaces it at once. Someone who copies it can, from this machine and while
+`serve` runs, read those ledgers and write comments in them under this program's name. They cannot
+claim, close, file or edit, and cannot use it from another machine. If it may have been copied, run
+`ikigai-t3-adapter key new`.
 
 ## Accessibility
 

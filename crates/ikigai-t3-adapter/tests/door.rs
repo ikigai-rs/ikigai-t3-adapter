@@ -279,7 +279,9 @@ fn a_full_door_waits_one_second_for_a_slow_request() {
 #[test]
 fn a_body_over_64_kib_is_413() {
     let adapter = adapter();
-    let too_large = "The request is larger than 64 KiB, the most this adapter reads.";
+    let too_large = "The request is larger than 64 KiB, the most this adapter reads, so nothing \
+                     in it was read or written. A comment must fit in that, with the rest of T3's \
+                     request.";
     let padded = |length: usize| {
         let body = r#"{"query":"query T3Viewer{viewer{id}}","extensions":{"a":""#;
         let close = r#""}}"#;
@@ -406,4 +408,41 @@ fn the_door_is_closed_on_every_other_address() {
     assert!(!outside.is_loopback() && !outside.is_unspecified());
     assert!(TcpStream::connect(("127.0.0.1", adapter.port)).is_ok());
     assert!(TcpStream::connect((outside, adapter.port)).is_err());
+}
+
+/// A comment the door refuses reaches gonk not at all, and one it lets in is written once.
+#[test]
+fn a_comment_the_door_refuses_is_never_written() {
+    let adapter = Adapter::start(FakeGonk::holding(vec![common::item(12, "Twelve")]));
+    let comment = |text: &str| {
+        let input = serde_json::json!({
+            "input": { "issueId": "urn:iki:ledger:my-app:item:01test12", "body": text },
+        });
+        adapter.call().graphql("T3CommentCreate", input)
+    };
+    let port = adapter.port;
+    let statuses = [
+        comment("no key").without("authorization").send().status,
+        comment("wrong key")
+            .with("authorization", "x")
+            .send()
+            .status,
+        comment("a page")
+            .and("origin", "http://evil.example")
+            .send()
+            .status,
+        comment("another host")
+            .with("host", &format!("evil.example:{port}"))
+            .send()
+            .status,
+        comment(&"x".repeat(64 * 1024)).send().status,
+    ];
+    assert_eq!(statuses, [401, 401, 403, 421, 413]);
+    assert_eq!(adapter.gonk.written(), []);
+    assert_eq!(adapter.gonk.asked.load(Ordering::SeqCst), 0);
+
+    let reply = comment("Let in.").send();
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.body["data"]["commentCreate"]["success"], true);
+    assert_eq!(adapter.gonk.written().len(), 1);
 }

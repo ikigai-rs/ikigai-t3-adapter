@@ -19,11 +19,12 @@ use ikigai_t3_adapter::{config, schema, SUPPORTED_T3};
 use jiff::Timestamp;
 
 const USAGE: &str = "\
-Shows gonk ledgers in T3 Code's Issues panel, read-only.
+Shows gonk ledgers in T3 Code's Issues panel, where the only change is a comment.
 
 Usage:
   ikigai-t3-adapter serve      Answer T3 on 127.0.0.1 until stopped.
   ikigai-t3-adapter check      Say which gonk, certificate, ledgers and codes serve would use.
+                               It writes nothing.
   ikigai-t3-adapter key new    Make a new key for T3 and print it once. Any earlier key stops working.
   ikigai-t3-adapter code set <ledger> <CODE>
                                Give a ledger the code T3 shows for it, such as APP in APP-12. A
@@ -153,9 +154,19 @@ fn check(home: Option<PathBuf>) -> Result<(), String> {
     let (gonk, certificate) = gonk(&settings)?;
     let codes = CodeFile::in_home(&home);
     introduce(&settings, &certificate, &codes);
-    describe(&Ledgers::new(gonk, codes).look()?);
+    let plan = Ledgers::new(gonk, codes).look()?;
+    describe(&plan);
+    if !plan.shown.is_empty() {
+        // gonk has no read that says what a grant allows, and a comment cannot be taken back.
+        log(COMMENTS_UNKNOWN);
+    }
     Ok(())
 }
+
+/// What `check` says of comments, because it cannot tell.
+const COMMENTS_UNKNOWN: &str = "Whether gonk lets T3 comment in each of these ledgers cannot be \
+     told without writing a comment, which `check` never does. On gonk's machine, `ikigai-gonk \
+     client list` shows this certificate's grant.";
 
 /// gonk as the settings name it, and the certificate, which must be there from the start.
 fn gonk(settings: &Settings) -> Result<(QuicGonk, Certificate), String> {

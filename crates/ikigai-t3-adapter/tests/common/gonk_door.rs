@@ -43,9 +43,21 @@ impl Answer {
     }
 }
 
+/// What the door says to a write, once it has recorded it.
+#[derive(Clone)]
+pub enum Write {
+    Written,
+    Refuses(fn() -> Error),
+    /// Says nothing for this long, then that it is written.
+    Silence(Duration),
+}
+
 pub struct GonkDoor {
     pub address: SocketAddr,
     pub answer: Arc<Mutex<Answer>>,
+    pub write: Arc<Mutex<Write>>,
+    /// Every write, in order: its name, then its arguments as `name=value`, sorted.
+    pub writes: Arc<Mutex<Vec<Vec<String>>>>,
     pub asked: Arc<AtomicUsize>,
     /// The last read: its name, then its arguments as `name=value` in order.
     pub last: Arc<Mutex<Vec<String>>>,
@@ -64,6 +76,8 @@ impl GonkDoor {
         let mut door = GonkDoor {
             address: "127.0.0.1:0".parse().unwrap(),
             answer: Arc::new(Mutex::new(answer)),
+            write: Arc::new(Mutex::new(Write::Written)),
+            writes: Arc::default(),
             asked: Arc::default(),
             last: Arc::default(),
             opened: Arc::default(),
@@ -78,6 +92,10 @@ impl GonkDoor {
 
     pub fn says(&self, answer: Answer) {
         *self.answer.lock().unwrap() = answer;
+    }
+
+    pub fn written(&self) -> Vec<Vec<String>> {
+        self.writes.lock().unwrap().clone()
     }
 
     pub fn asked(&self) -> usize {
@@ -97,6 +115,8 @@ impl GonkDoor {
         self.address = socket.local_addr().unwrap();
         let everything = Everything {
             answer: Arc::clone(&self.answer),
+            write: Arc::clone(&self.write),
+            writes: Arc::clone(&self.writes),
             asked: Arc::clone(&self.asked),
             last: Arc::clone(&self.last),
             sent: Arc::clone(&self.sent),
@@ -221,6 +241,8 @@ impl Grammar for EveryName {
 
 struct Everything {
     answer: Arc<Mutex<Answer>>,
+    write: Arc<Mutex<Write>>,
+    writes: Arc<Mutex<Vec<Vec<String>>>>,
     asked: Arc<AtomicUsize>,
     last: Arc<Mutex<Vec<String>>>,
     sent: Arc<AtomicU64>,
@@ -233,6 +255,9 @@ impl Endpoint for Everything {
     }
 
     async fn invoke_body(&self, call: &Invocation<'_>) -> Result<Representation<Body>, Error> {
+        if call.request.verb == Verb::Sink {
+            return self.sink(call).await;
+        }
         self.asked.fetch_add(1, Ordering::SeqCst);
         assert_eq!(call.request.verb, Verb::Source);
         assert_eq!(call.inline_str("as").unwrap(), "application/json");
@@ -284,6 +309,31 @@ impl Endpoint for Everything {
         Ok(Representation::from_body(
             ReprType::new("application/json"),
             body,
+        ))
+    }
+}
+
+impl Everything {
+    /// Records a write, then answers it.
+    async fn sink(&self, call: &Invocation<'_>) -> Result<Representation<Body>, Error> {
+        let mut said: Vec<String> = call
+            .request
+            .args
+            .keys()
+            .map(|arg| format!("{arg}={}", call.inline_str(arg).unwrap()))
+            .collect();
+        said.sort();
+        said.insert(0, call.request.target.as_str().to_string());
+        self.writes.lock().unwrap().push(said);
+        let write = self.write.lock().unwrap().clone();
+        match write {
+            Write::Written => {}
+            Write::Refuses(error) => return Err(error()),
+            Write::Silence(time) => tokio::time::sleep(time).await,
+        }
+        Ok(Representation::from_body(
+            ReprType::new("text/plain"),
+            Body::from(b"commented on #12".to_vec()),
         ))
     }
 }

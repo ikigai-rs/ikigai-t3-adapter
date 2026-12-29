@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::hash::Hash;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -18,7 +18,7 @@ use async_graphql::{ServerError, ServerResult, Value};
 use tokio::sync::{OnceCell, Semaphore};
 use tokio::time::Instant;
 
-use crate::gonk::{Gonk, GonkError, Team};
+use crate::gonk::{may_have_been_written, Gonk, GonkError, Team, Unwritten};
 use crate::items::{Ask, Item, Page, Sort};
 use crate::quic::MAX_ANSWER;
 use crate::text::{brief, cut, log};
@@ -107,6 +107,8 @@ pub struct Asked {
     items: Memo<(String, String), Option<Arc<Item>>>,
     labels: Memo<String, Arc<Labels>>,
     reply: AtomicUsize,
+    /// Whether a comment was asked for. One request writes one at most.
+    commented: AtomicBool,
     /// The first error, which is the whole answer.
     failed: OnceLock<String>,
 }
@@ -131,6 +133,7 @@ impl Asked {
             items: Memo::default(),
             labels: Memo::default(),
             reply: AtomicUsize::new(0),
+            commented: AtomicBool::new(false),
             failed: OnceLock::new(),
         }
     }
@@ -197,6 +200,89 @@ impl Asked {
             Ok(Arc::new(Labels { names, cut_short }))
         };
         self.labels.get(ledger.to_string(), read).await
+    }
+
+    /// Whether this request has asked for a comment already.
+    pub fn has_commented(&self) -> bool {
+        self.commented.load(Ordering::SeqCst)
+    }
+
+    /// Writes a comment, once. It shares the places of the reads and the request's time, and is
+    /// never made again: not when it fails, and not when the request asks for a second.
+    ///
+    /// When the time runs out, whether it was sent is known: the write starts only if nobody has
+    /// stopped waiting for it, and once it has started it is not called unsent.
+    pub async fn comment(
+        &self,
+        reads: &Reads,
+        ledger: &str,
+        item: &str,
+        text: &str,
+    ) -> Result<(), Unwritten> {
+        if self.commented.swap(true, Ordering::SeqCst) {
+            return Err(Unwritten::Refused(GonkError::new(ONE_COMMENT)));
+        }
+        let begun = Arc::new(Mutex::new(Begun::Waiting));
+        let writing = {
+            let begun = Arc::clone(&begun);
+            let (ledger, item, text) = (ledger.to_string(), item.to_string(), text.to_string());
+            async move {
+                let place = Arc::clone(&reads.places).acquire_owned().await;
+                let gonk = Arc::clone(&reads.gonk);
+                tokio::task::spawn_blocking(move || {
+                    let _place = place;
+                    {
+                        let mut begun = begun.lock().unwrap_or_else(PoisonError::into_inner);
+                        if *begun == Begun::GaveUp {
+                            return Err(Unwritten::NotSent(GonkError::new(
+                                "This adapter stopped waiting for a place to write the comment.",
+                            )));
+                        }
+                        *begun = Begun::Started;
+                    }
+                    gonk.comment(&ledger, &item, &text)
+                })
+                .await
+            }
+        };
+        let answer = match tokio::time::timeout_at(self.began + reads.patience, writing).await {
+            Ok(Ok(answer)) => answer,
+            // The thread ended without an answer: whether it sent the comment is not known.
+            Ok(Err(_)) => Err(Unwritten::Unknown(GonkError::new(may_have_been_written(
+                "Writing to gonk failed",
+            )))),
+            Err(_) => {
+                let mut begun = begun.lock().unwrap_or_else(PoisonError::into_inner);
+                let waited = reads.patience.as_secs();
+                if *begun == Begun::Started {
+                    Err(Unwritten::Unknown(GonkError::new(may_have_been_written(
+                        &format!("gonk did not answer within {waited} seconds"),
+                    ))))
+                } else {
+                    *begun = Begun::GaveUp;
+                    Err(Unwritten::NotSent(GonkError::new(format!(
+                        "gonk had no place for the comment within {waited} seconds. Try again in a \
+                         moment."
+                    ))))
+                }
+            }
+        };
+        if let Err(why) = &answer {
+            if let Some(words) = &why.error().gonk {
+                // gonk's reason may quote the comment, which is never logged.
+                let words = if !text.trim().is_empty() && words.contains(text.trim()) {
+                    "(gonk's reason quotes the comment, so it is not written here)"
+                } else {
+                    words
+                };
+                log(&format!(
+                    "{} could not comment in the ledger `{ledger}`, because gonk said: {}",
+                    operation(self.operation.as_deref()),
+                    cut(words, LOGGED)
+                ));
+            }
+        }
+        answer
     }
 
     /// The only way to gonk: counted, timed, and on a thread that may block. `ledger` is the one
@@ -270,12 +356,29 @@ pub fn too_large() -> String {
 /// The most characters of gonk's own error that go into the log.
 const LOGGED: usize = 2000;
 
-/// The line that keeps gonk's own words for a read it refused.
-fn refused(operation: Option<&str>, ledger: Option<&str>, words: &str) -> String {
-    let operation = match operation {
+/// Refuses a second comment in one request. T3 sends one.
+pub const ONE_COMMENT: &str =
+    "One request writes one comment at most, so the second in this request was not sent.";
+
+/// Where a comment's write has got to, for a request that stops waiting for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Begun {
+    Waiting,
+    Started,
+    GaveUp,
+}
+
+/// T3's operation, in a line of the log.
+fn operation(operation: Option<&str>) -> String {
+    match operation {
         Some(name) => format!("T3's `{}`", cut(name, 100)),
         None => "A query of T3's".to_string(),
-    };
+    }
+}
+
+/// The line that keeps gonk's own words for a read it refused.
+fn refused(operation: Option<&str>, ledger: Option<&str>, words: &str) -> String {
+    let operation = self::operation(operation);
     let of = match ledger {
         Some(ledger) => format!("the ledger `{ledger}`"),
         None => "the list of ledgers".to_string(),
