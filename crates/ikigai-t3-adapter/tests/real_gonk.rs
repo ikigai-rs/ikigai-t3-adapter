@@ -237,11 +237,17 @@ fn t3_reads_the_items_of_a_ledger() {
     let url = format!("http://localhost:{port}/l/my-app/item/1");
     assert_eq!(issue["url"], url);
     let page = &issue["comments"];
-    // Filed with a certificate and no author's name, so this is all that gonk says of who did.
+    // Filed with the writer's certificate and no author's name: shown as `client` and the first 12
+    // characters of its fingerprint, with the whole IRI in the id.
     for user in [&issue["creator"], &page["nodes"][0]["user"]] {
-        let name = user["displayName"].as_str().unwrap();
-        let digits = name.strip_prefix("urn:iki:host:gonk:client:").unwrap();
+        let id = user["id"].as_str().unwrap();
+        let digits = id.strip_prefix("author:urn:iki:host:gonk:client:").unwrap();
         assert!(digits.len() == 64 && digits.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(
+            user["displayName"],
+            format!("client {}", &digits[..12]),
+            "{user}"
+        );
     }
     // The newest 50, the oldest of them first.
     assert_eq!(page["nodes"].as_array().unwrap().len(), 50);
@@ -360,9 +366,12 @@ fn t3_comments_with_the_comment_grant_and_can_do_nothing_else() {
     assert_eq!(comments[0]["body"], body);
     let crt = std::fs::read_to_string(folder.join("client.crt")).unwrap();
     let fingerprint = ikigai_quic::fingerprint_of_pem(&crt).unwrap();
+    // Written with this program's certificate, so shown as the viewer, with the whole IRI in the
+    // id.
+    assert_eq!(comments[0]["user"]["displayName"], "t3-adapter");
     assert_eq!(
-        comments[0]["user"]["displayName"],
-        format!("urn:iki:host:gonk:client:{fingerprint}")
+        comments[0]["user"]["id"],
+        format!("author:urn:iki:host:gonk:client:{fingerprint}")
     );
     let item = as_adapter().items("my-app");
     assert!(item.contains("An item"), "{item}");
@@ -391,6 +400,13 @@ fn t3_comments_with_the_comment_grant_and_can_do_nothing_else() {
     assert_eq!(
         reply.refusal(),
         "This program does not have the right to close or reopen items in `my-app`, so nothing was written; see Allow closing and reopening in the README."
+    );
+    let claim = json!({ "id": id, "input": { "assigneeId": "author:t3-adapter" } });
+    let reply = adapter.call().graphql("T3IssueUpdate", claim).send();
+    assert_eq!(
+        reply.refusal(),
+        "This program does not have the right to claim or release items in `my-app`, so nothing \
+         was written; see Allow claiming and releasing in the README."
     );
     assert_eq!(as_adapter().items("my-app"), after);
 }
