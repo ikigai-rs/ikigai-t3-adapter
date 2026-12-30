@@ -556,3 +556,117 @@ fn t3_is_told_in_time_when_a_read_does_not_end() {
     // Reads nobody waits for any more still count, so they cannot pile up.
     assert_eq!(adapter.gonk.asked.load(Ordering::SeqCst), MAX_READS);
 }
+
+#[test]
+fn state_only_update_closes_an_open_item() {
+    let adapter = twelve();
+    let reply = adapter
+        .call()
+        .graphql(
+            "T3IssueUpdate",
+            json!({
+                "id": "MYAPP-12", "input": { "stateId": "gonk-done" }
+            }),
+        )
+        .send();
+    assert_eq!(
+        reply.body["data"]["issueUpdate"]["success"], true,
+        "{:?}",
+        reply.body
+    );
+}
+
+fn state(adapter: &Adapter, target: &str) -> common::Reply {
+    adapter
+        .call()
+        .graphql(
+            "T3IssueUpdate",
+            json!({ "id": "MYAPP-12", "input": { "stateId": target } }),
+        )
+        .send()
+}
+
+#[test]
+fn closes_each_reason_and_reopens() {
+    for (target, reason) in [
+        ("gonk-done", "done"),
+        ("gonk-duplicate", "duplicate"),
+        ("gonk-dropped", "wontfix"),
+    ] {
+        let adapter = twelve();
+        assert_eq!(
+            state(&adapter, target).body["data"]["issueUpdate"]["success"],
+            true
+        );
+        assert_eq!(adapter.gonk.written()[0].2, reason);
+        assert_eq!(
+            state(&adapter, "gonk-open").body["data"]["issueUpdate"]["success"],
+            true
+        );
+        assert_eq!(adapter.gonk.written()[1].2, "reopen");
+    }
+    let adapter = twelve();
+    assert_eq!(
+        state(&adapter, "gonk-open").body["data"]["issueUpdate"]["success"],
+        true
+    );
+    assert!(adapter.gonk.written().is_empty());
+}
+
+#[test]
+fn refuses_states_that_cannot_be_changed_without_writing() {
+    let adapter = twelve();
+    assert_eq!(
+        state(&adapter, "gonk-claimed").refusal(),
+        "Claim or release this item on gonk's page, so nothing was written."
+    );
+    assert_eq!(adapter.gonk.asked.load(Ordering::SeqCst), 0);
+    adapter.gonk.items.lock().unwrap()[0].claim = common::claimed_by("sam");
+    assert_eq!(
+        state(&adapter, "gonk-open").refusal(),
+        "Claim or release this item on gonk's page, so nothing was written."
+    );
+    assert_eq!(state(&adapter, "gonk-done").refusal(), "This item is claimed by sam, so nothing was written. Release the claim on gonk's page first.");
+    assert!(adapter.gonk.written().is_empty());
+    {
+        let mut items = adapter.gonk.items.lock().unwrap();
+        items[0].claim = None;
+        items[0].awaiting = Some("dispatcher".to_string());
+    }
+    assert_eq!(
+        state(&adapter, "gonk-done").refusal(),
+        "This item awaits its dispatcher, so nothing was written. Close it on gonk's page."
+    );
+    assert!(adapter.gonk.written().is_empty());
+    {
+        let mut items = adapter.gonk.items.lock().unwrap();
+        items[0].awaiting = None;
+        items[0].status = ikigai_t3_adapter::items::Status::Closed;
+        items[0].closed_reason = Some("done".into());
+    }
+    assert_eq!(
+        state(&adapter, "gonk-duplicate").refusal(),
+        "Reopen the item first, so nothing was written."
+    );
+    assert!(adapter.gonk.written().is_empty());
+}
+
+#[test]
+fn another_update_field_refuses_the_whole_request() {
+    let adapter = twelve();
+    for input in [
+        json!({"title": "new"}),
+        json!({"title": null, "stateId": "gonk-done"}),
+        json!({"description": "x", "stateId": "gonk-done"}),
+        json!({"labelIds": [], "stateId": "gonk-done"}),
+        json!({"assigneeId": null, "stateId": "gonk-done"}),
+    ] {
+        let reply = adapter
+            .call()
+            .graphql("T3IssueUpdate", json!({"id": "MYAPP-12", "input": input}))
+            .send();
+        assert_eq!(reply.refusal(), ONLY_COMMENTS);
+    }
+    assert_eq!(adapter.gonk.asked.load(Ordering::SeqCst), 0);
+    assert!(adapter.gonk.written().is_empty());
+}

@@ -51,9 +51,86 @@ impl GonkError {
 ///
 /// The only write is a comment, in [`Comments`]. Nothing here claims, closes, files or edits, and
 /// no other write is added.
-pub trait Gonk: Items + Comments {
+pub trait Gonk: Items + Comments + GonkState {
     /// Every ledger T3 is shown, in any order.
     fn teams(&self) -> Result<Vec<Team>, GonkError>;
+}
+
+/// A state T3 can request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    Open,
+    Claimed,
+    Done,
+    Duplicate,
+    Wontfix,
+}
+
+/// Decide on a write from the item read immediately before it.
+pub fn state_change(
+    item: &Item,
+    state: State,
+    viewer: &str,
+    principal: &str,
+) -> Result<Option<&'static str>, GonkError> {
+    use crate::items::Status;
+    if state == State::Claimed || (state == State::Open && item.claim.is_some()) {
+        return Err(GonkError::new(
+            "Claim or release this item on gonk's page, so nothing was written.",
+        ));
+    }
+    if item.status == Status::Closed {
+        if state == State::Open {
+            return Ok(Some("reopen"));
+        }
+        let same = match state {
+            State::Done => item.closed_reason.as_deref() == Some("done"),
+            State::Duplicate => item.closed_reason.as_deref() == Some("duplicate"),
+            State::Wontfix => !matches!(item.closed_reason.as_deref(), Some("done" | "duplicate")),
+            _ => false,
+        };
+        return if same {
+            Ok(None)
+        } else {
+            Err(GonkError::new(
+                "Reopen the item first, so nothing was written.",
+            ))
+        };
+    }
+    if state == State::Open {
+        return Ok(None);
+    }
+    if let Some(claim) = &item.claim {
+        let own = match &claim.principal {
+            Some(p) => p == principal,
+            None => claim.holder == viewer,
+        };
+        if !own {
+            return Err(GonkError::new(format!("This item is claimed by {}, so nothing was written. Release the claim on gonk's page first.", brief(&claim.holder))));
+        }
+    }
+    if item.awaiting.as_deref() == Some("dispatcher") {
+        return Err(GonkError::new(
+            "This item awaits its dispatcher, so nothing was written. Close it on gonk's page.",
+        ));
+    }
+    Ok(Some(match state {
+        State::Done => "done",
+        State::Duplicate => "duplicate",
+        State::Wontfix => "wontfix",
+        _ => unreachable!(),
+    }))
+}
+
+/// A state change reads the current item before it writes.
+pub trait GonkState: Send + Sync + 'static {
+    fn set_state(
+        &self,
+        ledger: &str,
+        item: &str,
+        state: State,
+        viewer: &str,
+    ) -> Result<(), Unwritten>;
 }
 
 /// The one write: a comment on an item.

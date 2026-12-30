@@ -15,7 +15,9 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use ikigai_t3_adapter::door::Door;
-use ikigai_t3_adapter::gonk::{Comments, Gonk, GonkError, Items, Team, Unwritten};
+use ikigai_t3_adapter::gonk::{
+    Comments, Gonk, GonkError, GonkState, Items, State, Team, Unwritten,
+};
 use ikigai_t3_adapter::items::{Ask, Claim, Comment, Item, Page, Sort, Status};
 use ikigai_t3_adapter::key::KeyFile;
 use ikigai_t3_adapter::quic::READ_LIMIT;
@@ -75,6 +77,8 @@ pub fn item(number: u64, title: &str) -> Item {
         body: format!("The body of {title}."),
         status: Status::Open,
         closed_reason: None,
+        digest: Some("test-digest".to_string()),
+        awaiting: None,
         labels: Vec::new(),
         author: Some("robin".to_string()),
         claim: None,
@@ -101,6 +105,7 @@ pub fn comments(count: usize) -> Vec<Comment> {
 pub fn claimed_by(name: &str) -> Option<Claim> {
     Some(Claim {
         holder: name.to_string(),
+        principal: None,
     })
 }
 
@@ -216,6 +221,52 @@ impl Items for FakeGonk {
         let mut items = items.iter().filter(|item| item.iri.starts_with(&ours));
         let found = items.find(|item| item.iri == iri || item.number.to_string() == id);
         Ok(found.cloned())
+    }
+}
+
+impl GonkState for FakeGonk {
+    fn set_state(
+        &self,
+        ledger: &str,
+        item: &str,
+        state: State,
+        viewer: &str,
+    ) -> Result<(), Unwritten> {
+        self.reads
+            .lock()
+            .unwrap()
+            .push(Asked::Item(ledger.to_string(), item.to_string()));
+        self.read(|| self.fails.clone().map_or(Ok(()), Err))
+            .map_err(Unwritten::NotSent)?;
+        let mut items = self.items.lock().unwrap();
+        let found = items.iter_mut().find(|i| i.iri == item).ok_or_else(|| {
+            Unwritten::Refused(GonkError::new(
+                "gonk has no such issue now, so nothing was written. Load the issue again.",
+            ))
+        })?;
+        let action = ikigai_t3_adapter::gonk::state_change(
+            found,
+            state,
+            viewer,
+            "urn:iki:host:gonk:client:test",
+        )
+        .map_err(Unwritten::Refused)?;
+        if let Some(action) = action {
+            self.writes.lock().unwrap().push((
+                ledger.to_string(),
+                item.to_string(),
+                action.to_string(),
+            ));
+            if action == "reopen" {
+                found.status = Status::Open;
+                found.closed_reason = None;
+            } else {
+                found.status = Status::Closed;
+                found.closed_reason = Some(action.to_string());
+                found.claim = None;
+            }
+        }
+        Ok(())
     }
 }
 

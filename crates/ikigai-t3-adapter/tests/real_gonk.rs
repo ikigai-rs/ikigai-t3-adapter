@@ -390,8 +390,7 @@ fn t3_comments_with_the_comment_grant_and_can_do_nothing_else() {
     let reply = adapter.call().graphql("T3IssueUpdate", update).send();
     assert_eq!(
         reply.refusal(),
-        "Through T3, a gonk ledger takes comments and no other change. Make this change on \
-         gonk's own page."
+        "This program does not have the right to close or reopen items in `my-app`, so nothing was written. See Allow closing and reopening in the README."
     );
     assert_eq!(as_adapter().items("my-app"), after);
 }
@@ -507,5 +506,66 @@ fn close_with_an_old_digest_releases_a_new_claim() {
             matches!(answer, Err(Error::Denied(_))),
             "{action}: {answer:?}"
         );
+    }
+}
+
+#[test]
+#[ignore = "needs the released ikigai-gonk; run with `cargo test --test real_gonk -- --ignored`"]
+fn t3_closes_and_reopens_with_the_close_grant() {
+    let mut gonk = Gonk::scratch();
+    let writer = gonk.add("writer", &["my-app=write"]);
+    let folder = gonk.add_with(
+        "t3-adapter",
+        &["my-app=read"],
+        &[
+            "urn:cap:ledger:close:my-app",
+            "urn:cap:store:write:graph:urn:iki:ledger:graph:my-app",
+        ],
+    );
+    gonk.start();
+    let writer = Client::with(&writer, gonk.address);
+    writer.file("my-app", "An item").unwrap();
+    let home = tempfile::tempdir().unwrap();
+    configure(home.path(), &gonk, &folder);
+    let adapter = Serving::configured(home.path(), gonk);
+    let client = Client::with(&folder, adapter.gonk.address);
+    let update = |state| {
+        adapter
+            .call()
+            .graphql(
+                "T3IssueUpdate",
+                json!({"id": "MYAPP-1", "input": {"stateId": state}}),
+            )
+            .send()
+    };
+    let read = || -> Value {
+        let result = client
+            .issue(
+                Verb::Source,
+                "urn:iki:ledger:my-app:item:1",
+                &[("as", "application/json")],
+            )
+            .unwrap();
+        serde_json::from_slice(&result.bytes).unwrap()
+    };
+    for (state, reason) in [
+        ("gonk-done", "done"),
+        ("gonk-duplicate", "duplicate"),
+        ("gonk-dropped", "wontfix"),
+    ] {
+        let reply = update(state);
+        assert_eq!(
+            reply.body["data"]["issueUpdate"]["success"], true,
+            "{}",
+            reply.body
+        );
+        assert_eq!(read()["item"]["closed_reason"], reason);
+        let reply = update("gonk-open");
+        assert_eq!(
+            reply.body["data"]["issueUpdate"]["success"], true,
+            "{}",
+            reply.body
+        );
+        assert_eq!(read()["item"]["status"], "open");
     }
 }

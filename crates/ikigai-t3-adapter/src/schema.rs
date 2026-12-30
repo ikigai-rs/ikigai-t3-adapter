@@ -9,15 +9,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_graphql::{
-    scalar, Context, EmptySubscription, Enum, Error, InputObject, Object, Request, Response,
-    Result, Schema, SimpleObject, Value, ID,
+    scalar, Context, EmptySubscription, Enum, Error, InputObject, MaybeUndefined, Object, Request,
+    Response, Result, Schema, SimpleObject, Value, ID,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::cursor;
 use crate::drift::Validation;
 use crate::filter::{self, Wanted};
-use crate::gonk::{Gonk, GonkError, Team as GonkTeam, NOT_SENT};
+use crate::gonk::{Gonk, GonkError, State, Team as GonkTeam, NOT_SENT};
 use crate::items::{Item, Sort, Status, MAX_NUMBER};
 use crate::reads::ONE_COMMENT;
 use crate::reads::{About, Asked, Charge, Reads, FIELD, PATIENCE};
@@ -342,9 +342,60 @@ impl Mutation {
         only_comments()
     }
 
-    async fn issue_update(&self, id: String, input: IssueUpdateInput) -> Result<IssuePayload> {
-        let _ = (id, input);
-        only_comments()
+    async fn issue_update(
+        &self,
+        ctx: &Context<'_>,
+        id: String,
+        input: IssueUpdateInput,
+    ) -> Result<IssuePayload> {
+        if !input.title.is_undefined()
+            || !input.description.is_undefined()
+            || !input.label_ids.is_undefined()
+            || !input.assignee_id.is_undefined()
+        {
+            return only_comments();
+        }
+        let state = match input.state_id.as_deref() {
+            Some("gonk-open") => State::Open,
+            Some("gonk-claimed") => State::Claimed,
+            Some("gonk-done") => State::Done,
+            Some("gonk-duplicate") => State::Duplicate,
+            Some("gonk-dropped") => State::Wontfix,
+            _ => return only_comments(),
+        };
+        if state == State::Claimed {
+            return Err(Error::new(
+                "Claim or release this item on gonk's page, so nothing was written.",
+            ));
+        }
+        let issue = look(ctx, &id).await?.ok_or_else(|| {
+            Error::new(format!(
+                "The issue `{}` was not found in the ledgers T3 is shown, so nothing was written.",
+                brief(&id)
+            ))
+        })?;
+        let asked = ctx.data::<Asked>()?;
+        let reads = ctx.data::<Reads>()?;
+        match asked
+            .set_state(
+                reads,
+                &issue.team.ledger,
+                &issue.item.iri,
+                state,
+                &ctx.data::<Site>()?.viewer,
+            )
+            .await
+        {
+            Ok(()) => Ok(IssuePayload {
+                success: true,
+                issue: None,
+            }),
+            Err(crate::gonk::Unwritten::NotSent(e)) => Err(Error::new(format!(
+                "{} The state change was not sent, so nothing was written.",
+                e.said
+            ))),
+            Err(e) => Err(Error::new(e.error().said.clone())),
+        }
     }
 
     /// The one write. The text is sent as it came, and only to an issue T3 is shown.
@@ -1049,10 +1100,10 @@ pub struct IssueCreateInput {
 
 #[derive(InputObject)]
 pub struct IssueUpdateInput {
-    pub title: Option<String>,
-    pub description: Option<String>,
-    pub label_ids: Option<Vec<String>>,
-    pub assignee_id: Option<String>,
+    pub title: MaybeUndefined<String>,
+    pub description: MaybeUndefined<String>,
+    pub label_ids: MaybeUndefined<Vec<String>>,
+    pub assignee_id: MaybeUndefined<String>,
     pub state_id: Option<String>,
 }
 

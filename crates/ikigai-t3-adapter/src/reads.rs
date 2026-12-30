@@ -18,7 +18,7 @@ use async_graphql::{ServerError, ServerResult, Value};
 use tokio::sync::{OnceCell, Semaphore};
 use tokio::time::Instant;
 
-use crate::gonk::{may_have_been_written, Gonk, GonkError, Team, Unwritten};
+use crate::gonk::{may_have_been_written, Gonk, GonkError, State, Team, Unwritten};
 use crate::items::{Ask, Item, Page, Sort};
 use crate::quic::MAX_ANSWER;
 use crate::text::{brief, cut, log};
@@ -283,6 +283,61 @@ impl Asked {
             }
         }
         answer
+    }
+
+    pub async fn set_state(
+        &self,
+        reads: &Reads,
+        ledger: &str,
+        item: &str,
+        state: State,
+        viewer: &str,
+    ) -> Result<(), Unwritten> {
+        if self.commented.swap(true, Ordering::SeqCst) {
+            return Err(Unwritten::Refused(GonkError::new(
+                "One request writes at most once, so nothing more was written.",
+            )));
+        }
+        let begun = Arc::new(Mutex::new(Begun::Waiting));
+        let writing = {
+            let begun = Arc::clone(&begun);
+            let (ledger, item, viewer) = (ledger.to_owned(), item.to_owned(), viewer.to_owned());
+            async move {
+                let place = Arc::clone(&reads.places).acquire_owned().await;
+                let gonk = Arc::clone(&reads.gonk);
+                tokio::task::spawn_blocking(move || {
+                    let _place = place;
+                    {
+                        let mut begun = begun.lock().unwrap_or_else(PoisonError::into_inner);
+                        if *begun == Begun::GaveUp {
+                            return Err(Unwritten::NotSent(GonkError::new(
+                                "The adapter stopped waiting for a place to change the state.",
+                            )));
+                        }
+                        *begun = Begun::Started;
+                    }
+                    gonk.set_state(&ledger, &item, state, &viewer)
+                })
+                .await
+            }
+        };
+        match tokio::time::timeout_at(self.began + reads.patience, writing).await {
+            Ok(Ok(answer)) => answer,
+            Ok(Err(_)) => Err(Unwritten::Unknown(GonkError::new(
+                "The state change may have been written. Load the issue again before trying again.",
+            ))),
+            Err(_) => {
+                let mut begun = begun.lock().unwrap_or_else(PoisonError::into_inner);
+                if *begun == Begun::Started {
+                    Err(Unwritten::Unknown(GonkError::new("The state change may have been written. Load the issue again before trying again.")))
+                } else {
+                    *begun = Begun::GaveUp;
+                    Err(Unwritten::NotSent(GonkError::new(
+                        "gonk had no place for the state change in time. Try again in a moment.",
+                    )))
+                }
+            }
+        }
     }
 
     /// The only way to gonk: counted, timed, and on a thread that may block. `ledger` is the one
