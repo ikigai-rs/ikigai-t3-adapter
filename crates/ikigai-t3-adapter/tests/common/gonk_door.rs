@@ -48,6 +48,8 @@ impl Answer {
 pub enum Write {
     Written,
     Refuses(fn() -> Error),
+    /// Changes the item after its read and refuses its old digest.
+    ChangeThenRefuse(Answer),
     /// Says nothing for this long, then that it is written.
     Silence(Duration),
 }
@@ -329,6 +331,10 @@ impl Everything {
         match write {
             Write::Written => {}
             Write::Refuses(error) => return Err(error()),
+            Write::ChangeThenRefuse(answer) => {
+                *self.answer.lock().unwrap() = answer;
+                return Err(Error::Conflict("expected digest changed".into()));
+            }
             Write::Silence(time) => tokio::time::sleep(time).await,
         }
         Ok(Representation::from_body(

@@ -732,3 +732,27 @@ fn state_read_failure_never_sends_a_write() {
     assert!(matches!(result, Err(Unwritten::NotSent(_))));
     assert!(scene.door.written().is_empty());
 }
+
+#[test]
+fn a_change_between_read_and_write_refuses_the_old_digest() {
+    let original = guarded_item();
+    let mut changed = original.clone();
+    changed["item"]["title"] = json!("Changed");
+    changed["item"]["digest"] = json!(format!("sha256:{}", "b".repeat(64)));
+    let scene = scene(Answer::Text(original.to_string()));
+    *scene.door.write.lock().unwrap() = Write::ChangeThenRefuse(Answer::Text(changed.to_string()));
+    let id = "urn:iki:ledger:my-app:item:01test12";
+    let result = scene.gonk.set_state("my-app", id, State::Done, "robin");
+    assert!(matches!(result, Err(Unwritten::Refused(_))));
+    assert_eq!(
+        scene
+            .gonk
+            .item("my-app", "01test12")
+            .unwrap()
+            .unwrap()
+            .title,
+        "Changed"
+    );
+    assert_eq!(scene.door.written().len(), 1);
+    assert!(scene.door.written()[0].contains(&format!("if_digest=sha256:{}", "a".repeat(64))));
+}

@@ -569,3 +569,51 @@ fn t3_closes_and_reopens_with_the_close_grant() {
         assert_eq!(read()["item"]["status"], "open");
     }
 }
+
+#[test]
+#[ignore = "needs the released ikigai-gonk; run with `cargo test --test real_gonk -- --ignored`"]
+fn a_changed_item_refuses_a_close_with_the_old_digest() {
+    let mut gonk = Gonk::scratch();
+    let writer = gonk.add("writer", &["my-app=write"]);
+    let closer = gonk.add_with(
+        "closer",
+        &["my-app=read"],
+        &[
+            "urn:cap:ledger:close:my-app",
+            "urn:cap:store:write:graph:urn:iki:ledger:graph:my-app",
+        ],
+    );
+    gonk.start();
+    let writer = Client::with(&writer, gonk.address);
+    let closer = Client::with(&closer, gonk.address);
+    writer.file("my-app", "Before").unwrap();
+    let read = || -> Value {
+        let answer = closer
+            .issue(
+                Verb::Source,
+                "urn:iki:ledger:my-app:item:1",
+                &[("as", "application/json")],
+            )
+            .unwrap();
+        serde_json::from_slice(&answer.bytes).unwrap()
+    };
+    let before = read();
+    let digest = before["item"]["digest"].as_str().unwrap();
+    writer
+        .issue(
+            Verb::Sink,
+            "urn:iki:ledger:my-app:item:1",
+            &[("content", "After")],
+        )
+        .unwrap();
+    assert_ne!(read()["item"]["digest"], digest);
+    let answer = closer.issue(
+        Verb::Sink,
+        "urn:iki:ledger:my-app:close",
+        &[("item", "1"), ("reason", "done"), ("if_digest", digest)],
+    );
+    assert!(matches!(answer, Err(Error::Conflict(_))), "{answer:?}");
+    let after = read();
+    assert_eq!(after["item"]["status"], "open");
+    assert_eq!(after["item"]["title"], "After");
+}

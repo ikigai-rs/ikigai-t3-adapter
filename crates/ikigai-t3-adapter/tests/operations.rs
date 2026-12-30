@@ -670,3 +670,37 @@ fn another_update_field_refuses_the_whole_request() {
     assert_eq!(adapter.gonk.asked.load(Ordering::SeqCst), 0);
     assert!(adapter.gonk.written().is_empty());
 }
+
+#[test]
+fn only_the_certificate_principal_or_legacy_viewer_is_our_claim() {
+    let adapter = twelve();
+    {
+        let mut items = adapter.gonk.items.lock().unwrap();
+        items[0].claim = common::claimed_by("robin");
+    }
+    assert_eq!(
+        state(&adapter, "gonk-done").body["data"]["issueUpdate"]["success"],
+        true
+    );
+    assert_eq!(adapter.gonk.written().len(), 1);
+    let adapter = twelve();
+    {
+        let mut items = adapter.gonk.items.lock().unwrap();
+        let mut claim = common::claimed_by("someone").unwrap();
+        claim.principal = Some("urn:iki:host:gonk:client:test".into());
+        items[0].claim = Some(claim);
+    }
+    assert_eq!(
+        state(&adapter, "gonk-done").body["data"]["issueUpdate"]["success"],
+        true
+    );
+    let adapter = twelve();
+    {
+        let mut items = adapter.gonk.items.lock().unwrap();
+        let mut claim = common::claimed_by("robin").unwrap();
+        claim.principal = Some("urn:iki:host:gonk:client:other".into());
+        items[0].claim = Some(claim);
+    }
+    assert_eq!(state(&adapter, "gonk-done").refusal(), "This item is claimed by robin, so nothing was written. Release the claim on gonk's page first.");
+    assert!(adapter.gonk.written().is_empty());
+}
