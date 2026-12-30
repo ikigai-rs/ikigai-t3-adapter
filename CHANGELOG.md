@@ -5,6 +5,13 @@ that carries it.
 
 ## Unreleased
 
+## 0.2.0 (2026-12-30)
+
+**Upgrade from older versions:** replace the program and start it again. The key, the ledger codes,
+the settings and the certificate stay as they are, and an existing grant does exactly what it did.
+Closing and claiming stay off until the grant allows them: see "Allow closing and reopening" and
+"Allow claiming and releasing" in the README. Reload T3's page to see the new states.
+
 - Open, unclaimed deferred items appear as Deferred in T3's open list. Defer and resume them in
   gonk; choosing Deferred or choosing Open on an unclaimed deferred item in T3 writes nothing.
   Claimed and closed states take precedence.
