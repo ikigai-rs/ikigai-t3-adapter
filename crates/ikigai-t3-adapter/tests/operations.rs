@@ -288,6 +288,14 @@ fn a_comment_gonk_does_not_answer_in_time_may_have_been_written() {
         "gonk did not answer within 1 seconds after the comment was sent, so it may have been \
          written. Load the issue again to see whether it was, before you write it a second time."
     );
+    // The held write records on the fake's own thread once the lock is let go, which may be after
+    // the reply arrived: wait for it, with a limit, and then make sure it was the only one.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while adapter.gonk.written().is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(adapter.gonk.written().len(), 1);
+    std::thread::sleep(Duration::from_millis(200));
     assert_eq!(adapter.gonk.written().len(), 1);
 }
 
