@@ -395,3 +395,116 @@ fn t3_comments_with_the_comment_grant_and_can_do_nothing_else() {
     );
     assert_eq!(as_adapter().items("my-app"), after);
 }
+
+#[test]
+#[ignore = "needs the released ikigai-gonk; run with `cargo test --test real_gonk -- --ignored`"]
+fn a_digest_does_not_guard_against_a_new_claim() {
+    let mut gonk = Gonk::scratch();
+    let owner_folder = gonk.add("writer", &["my-app=write"]);
+    let adapter_folder = gonk.add_with(
+        "closer",
+        &["my-app=read"],
+        &[
+            "urn:cap:ledger:close:my-app",
+            "urn:cap:store:write:graph:urn:iki:ledger:graph:my-app",
+        ],
+    );
+    let close_only_folder = gonk.add_with(
+        "close-only",
+        &["my-app=read"],
+        &["urn:cap:ledger:close:my-app"],
+    );
+    let graph_only_folder = gonk.add_with(
+        "graph-only",
+        &["my-app=read"],
+        &["urn:cap:store:write:graph:urn:iki:ledger:graph:my-app"],
+    );
+    gonk.start();
+    let writer = Client::with(&owner_folder, gonk.address);
+    let closer = Client::with(&adapter_folder, gonk.address);
+    writer.file("my-app", "A race").unwrap();
+    let read = || -> Value {
+        let result = closer
+            .issue(
+                Verb::Source,
+                "urn:iki:ledger:my-app:item:1",
+                &[("as", "application/json")],
+            )
+            .unwrap();
+        serde_json::from_slice(&result.bytes).unwrap()
+    };
+    let before = read();
+    let digest = before["item"]["digest"].as_str().unwrap();
+    assert!(before["item"]["claim"].is_null());
+    for folder in [&close_only_folder, &graph_only_folder] {
+        let limited = Client::with(folder, gonk.address);
+        let answer = limited.issue(
+            Verb::Sink,
+            "urn:iki:ledger:my-app:close",
+            &[("item", "1"), ("reason", "done"), ("if_digest", digest)],
+        );
+        assert!(
+            matches!(answer, Err(Error::Denied(_))),
+            "{folder:?}: {answer:?}"
+        );
+    }
+    writer
+        .issue(
+            Verb::Sink,
+            "urn:iki:ledger:my-app:claim",
+            &[("item", "1"), ("content", "other")],
+        )
+        .unwrap();
+    let claimed = read();
+    assert_eq!(claimed["item"]["claim"]["holder"], "other");
+    assert_eq!(claimed["item"]["digest"], digest);
+    closer
+        .issue(
+            Verb::Sink,
+            "urn:iki:ledger:my-app:close",
+            &[("item", "1"), ("reason", "done"), ("if_digest", digest)],
+        )
+        .unwrap();
+    let after = read();
+    assert_eq!(after["item"]["status"], "closed");
+    assert!(after["item"]["claim"].is_null());
+
+    // Neither scope on its own can reopen either.
+    let closed_digest = after["item"]["digest"].as_str().unwrap();
+    for folder in [&close_only_folder, &graph_only_folder] {
+        let limited = Client::with(folder, gonk.address);
+        let answer = limited.issue(
+            Verb::Sink,
+            "urn:iki:ledger:my-app:reopen",
+            &[("item", "1"), ("if_digest", closed_digest)],
+        );
+        assert!(
+            matches!(answer, Err(Error::Denied(_))),
+            "{folder:?}: {answer:?}"
+        );
+    }
+    // The same proposed grant can reopen, but cannot file, edit, or claim.
+    closer
+        .issue(
+            Verb::Sink,
+            "urn:iki:ledger:my-app:reopen",
+            &[
+                ("item", "1"),
+                ("if_digest", after["item"]["digest"].as_str().unwrap()),
+            ],
+        )
+        .unwrap();
+    assert_eq!(read()["item"]["status"], "open");
+    for (action, args) in [
+        ("append", vec![("content", "Another item")]),
+        ("item:1", vec![("title", "Changed")]),
+        ("claim", vec![("item", "1"), ("content", "other")]),
+    ] {
+        let iri = format!("urn:iki:ledger:my-app:{action}");
+        let answer = closer.issue(Verb::Sink, &iri, &args);
+        assert!(
+            matches!(answer, Err(Error::Denied(_))),
+            "{action}: {answer:?}"
+        );
+    }
+}
