@@ -19,7 +19,7 @@ use tokio::sync::{OnceCell, Semaphore};
 use tokio::time::Instant;
 
 use crate::gonk::{may_have_been_written, Gonk, GonkError, State, Team, Unwritten};
-use crate::items::{Ask, Item, Page, Sort};
+use crate::items::{Ask, Item, Page};
 use crate::quic::MAX_ANSWER;
 use crate::text::{brief, cut, log};
 
@@ -46,8 +46,8 @@ pub const MAX_REPLY: usize = 2 * MAX_ANSWER;
 /// What a field costs beyond its own text: its name and its place in memory.
 pub const FIELD: usize = 64;
 
-/// The most items the labels of a ledger are collected from, which is also the most gonk lists.
-pub const MAX_LABELED: usize = 500;
+/// The most entries one page lists, which is also the most T3 asks for.
+pub const MAX_PAGE: usize = 250;
 
 /// gonk, and how it may be used. One for the whole program.
 pub struct Reads {
@@ -105,20 +105,12 @@ pub struct Asked {
     teams: OnceCell<Result<Arc<Vec<Team>>, GonkError>>,
     pages: Memo<Ask, Arc<Page>>,
     items: Memo<(String, String), Option<Arc<Item>>>,
-    labels: Memo<String, Arc<Labels>>,
+    labels: Memo<String, Arc<Vec<String>>>,
     reply: AtomicUsize,
     /// Whether a comment was asked for. One request writes one at most.
     commented: AtomicBool,
     /// The first error, which is the whole answer.
     failed: OnceLock<String>,
-}
-
-/// The labels on a ledger's items.
-pub struct Labels {
-    /// In order, each once.
-    pub names: Vec<String>,
-    /// Whether the ledger has items that were not looked at.
-    pub cut_short: bool,
 }
 
 impl Asked {
@@ -174,30 +166,21 @@ impl Asked {
         self.items.get((ledger.to_string(), id), read).await
     }
 
-    /// gonk has no list of labels, so they are collected from the items that changed last.
-    pub async fn labels(&self, reads: &Reads, ledger: &str) -> Result<Arc<Labels>, GonkError> {
+    /// One read per ledger, shared even when two fields ask for different page sizes.
+    /// One extra name tells T3 when its largest page leaves labels out.
+    pub async fn labels(&self, reads: &Reads, ledger: &str) -> Result<Arc<Vec<String>>, GonkError> {
         let read = |ledger: String| async move {
-            let ask = Ask {
-                ledger: ledger.clone(),
-                status: None,
-                holder: None,
-                labels: Vec::new(),
-                text: None,
-                sort: Sort::Modified,
-                limit: MAX_LABELED,
-                offset: 0,
-            };
-            let page = self.page(reads, ask).await?;
-            let mut names: Vec<_> = page.items.iter().flat_map(|i| i.labels.clone()).collect();
-            names.sort();
-            names.dedup();
-            let cut_short = page.total > MAX_LABELED;
-            let line = format!(
-                "T3 is offered the labels of the {MAX_LABELED} items of `{ledger}` that changed \
-                 last, because the ledger has more items than that."
-            );
-            reads.say(About::Labels, &ledger, cut_short.then_some(line));
-            Ok(Arc::new(Labels { names, cut_short }))
+            let name = ledger.clone();
+            let names = self
+                .read(reads, Some(&ledger), move |gonk| {
+                    gonk.labels(&name, MAX_PAGE + 1)
+                })
+                .await?;
+            let line = (names.len() > MAX_PAGE).then(|| {
+                format!("T3 reads at most {MAX_PAGE} labels of `{ledger}`, which has more.")
+            });
+            reads.say(About::Labels, &ledger, line);
+            Ok(Arc::new(names))
         };
         self.labels.get(ledger.to_string(), read).await
     }
@@ -557,6 +540,10 @@ mod state_tests {
 
     struct Never;
     impl Items for Never {
+        fn labels(&self, _: &str, _: usize) -> Result<Vec<String>, GonkError> {
+            unreachable!()
+        }
+
         fn page(&self, _: &Ask) -> Result<Page, GonkError> {
             unreachable!()
         }

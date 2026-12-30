@@ -146,7 +146,7 @@ What the terminal shows, all of it on standard error except the key, `--help` an
 | A system service that failed | The program could not start its threads, and the system's reason | none |
 | Items gonk itself cannot read | gonk cannot read an item of `my-app`, so T3 is not shown it: and the item's name in gonk | `tests/program.rs`, exact |
 | One of T3's operations in a new form, while it runs | T3 sent its operation `T3Viewer` in a form T3 Code v0.1.17 and v0.1.18 do not send. It is answered if it is valid, and refused with the reason if not. If T3 was updated, update this adapter too. Each new form is said once. | `tests/program.rs`, exact |
-| Labels that may be missing from T3's list | T3 is offered the labels of the 500 items of `my-app` that changed last, because the ledger has more items than that. | `tests/program.rs`, exact |
+| A ledger with more labels than T3 reads | T3 reads at most 250 labels of `my-app`, which has more. | `tests/program.rs`, exact |
 | Labels of one item left out because T3 reads 250 at most | T3 reads at most 250 labels of MYAPP-1, which has 251. | `tests/program.rs`, exact |
 | Ledgers left out because T3 reads 250 at most | T3 reads at most 250 ledgers, so these are not shown: a, b. | `tests/program.rs`, exact |
 
@@ -240,6 +240,10 @@ The maintainers of this repository own this file and review it with every change
 read.
 
 ### Change history
+
+- 2026-12-29: the label warning reports when the ledger has more labels than T3 reads. A refused
+  label query says "list the labels" without a filter suggestion. An invalid response names
+  "gonk's list of labels" and the reason it cannot be read. See `tests/quic.rs`.
 
 - 2026-12-24: first version, for the local door, the key and the first query.
 - 2026-12-24: sentences for a full door, a key file that could not be read, values that nest or

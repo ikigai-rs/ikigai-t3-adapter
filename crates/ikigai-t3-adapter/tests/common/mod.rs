@@ -167,6 +167,18 @@ impl Gonk for FakeGonk {
 }
 
 impl Items for FakeGonk {
+    fn labels(&self, ledger: &str, limit: usize) -> Result<Vec<String>, GonkError> {
+        self.read(|| self.fails.clone().map_or(Ok(()), Err))?;
+        let prefix = format!("urn:iki:ledger:{ledger}:item:");
+        let items = self.items.lock().unwrap();
+        let names: std::collections::BTreeSet<_> = items
+            .iter()
+            .filter(|item| item.iri.starts_with(&prefix))
+            .flat_map(|item| &item.labels)
+            .collect();
+        Ok(names.into_iter().take(limit).cloned().collect())
+    }
+
     fn page(&self, ask: &Ask) -> Result<Page, GonkError> {
         self.reads.lock().unwrap().push(Asked::Page(ask.clone()));
         self.read(|| self.fails.clone().map_or(Ok(()), Err))?;

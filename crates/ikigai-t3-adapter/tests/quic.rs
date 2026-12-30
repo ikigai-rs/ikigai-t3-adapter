@@ -58,6 +58,46 @@ fn it_lists_what_gonk_lists_now() {
 }
 
 #[test]
+fn label_discovery_reads_only_the_named_graph_and_checks_the_answer() {
+    let answer = |bindings: Value| {
+        Answer::Text(
+            json!({"head": {"vars": ["label"]}, "results": {"bindings": bindings}}).to_string(),
+        )
+    };
+    let scene = scene(answer(
+        json!([{"label": {"type": "literal", "value": "bug"}}]),
+    ));
+    let labels = || scene.gonk.labels("my-app", 251);
+    assert_eq!(labels(), names(&["bug"]));
+    let last = scene.door.last.lock().unwrap().clone();
+    assert_eq!(last[0], "urn:iki:store:graph-select");
+    assert_eq!(last[1], "as=application/sparql-results+json");
+    assert_eq!(last[2], "graph=urn:iki:ledger:graph:my-app");
+    assert!(last[3].contains("SELECT DISTINCT ?label"));
+    assert!(last[3].ends_with("ORDER BY ?label LIMIT 251"));
+    assert!(scene
+        .gonk
+        .labels("my-app urn:iki:ledger:graph:other", 251)
+        .is_err());
+    assert_eq!(scene.door.asked(), 1);
+    scene.door.says(answer(json!([])));
+    assert_eq!(labels(), names(&[]));
+    for bad in [
+        json!([{}]),
+        json!([{"label":{"type":"uri","value":"urn:x"}}]),
+        Value::Null,
+    ] {
+        scene.door.says(answer(bad));
+        assert!(labels().unwrap_err().said.contains("cannot be read"));
+    }
+    scene.door.says(Answer::Denied("no graph grant".into()));
+    assert!(labels()
+        .unwrap_err()
+        .said
+        .contains("does not let this adapter list the labels"));
+}
+
+#[test]
 fn a_restarted_gonk_is_found_again() {
     let mut scene = scene(Answer::ledgers(&["my-app"]));
     assert_eq!(scene.gonk.names(), names(&["my-app"]));

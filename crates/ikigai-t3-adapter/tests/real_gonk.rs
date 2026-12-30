@@ -129,6 +129,50 @@ fn list(adapter: &Serving<Gonk>, filter: Value, order: &str) -> Vec<u64> {
 
 #[test]
 #[ignore = "needs the released ikigai-gonk; run with `cargo test --test real_gonk -- --ignored`"]
+fn team_labels_include_old_closed_items_and_stay_in_one_ledger() {
+    let mut gonk = Gonk::scratch();
+    let writer = gonk.add("writer", &["my-app=write", "other=write"]);
+    let folder = gonk.add("t3-adapter", &["my-app=read", "other=read"]);
+    gonk.start();
+    let writer = Client::with(&writer, gonk.address);
+    let file = |ledger: &str, labels: &str| {
+        writer
+            .issue(
+                Verb::Sink,
+                &format!("urn:iki:ledger:{ledger}:append"),
+                &[("content", "An item"), ("labels", labels)],
+            )
+            .unwrap();
+    };
+    file("other", "unrelated");
+    file("my-app", "archived,shared");
+    writer
+        .issue(
+            Verb::Sink,
+            "urn:iki:ledger:my-app:close",
+            &[("item", "1"), ("reason", "done")],
+        )
+        .unwrap();
+    for _ in 0..1001 {
+        file("my-app", "recent,shared");
+    }
+    let home = tempfile::tempdir().unwrap();
+    configure(home.path(), &gonk, &folder);
+    let adapter = Serving::configured(home.path(), gonk);
+    let team = data(&adapter, "T3Team", json!({"key": "MYAPP"}));
+    let labels = &team["teams"]["nodes"][0]["labels"];
+    let names: Vec<_> = labels["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| &l["name"])
+        .collect();
+    assert_eq!(names, ["archived", "recent", "shared"]);
+    assert_eq!(labels["pageInfo"]["hasNextPage"], false);
+}
+
+#[test]
+#[ignore = "needs the released ikigai-gonk; run with `cargo test --test real_gonk -- --ignored`"]
 fn t3_reads_the_items_of_a_ledger() {
     let mut gonk = Gonk::scratch();
     let writer = gonk.add("writer", &["my-app=write", "secret=write"]);
