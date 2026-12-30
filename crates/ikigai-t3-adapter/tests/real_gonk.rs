@@ -398,7 +398,7 @@ fn t3_comments_with_the_comment_grant_and_can_do_nothing_else() {
 
 #[test]
 #[ignore = "needs the released ikigai-gonk; run with `cargo test --test real_gonk -- --ignored`"]
-fn a_digest_does_not_guard_against_a_new_claim() {
+fn close_with_an_old_digest_releases_a_new_claim() {
     let mut gonk = Gonk::scratch();
     let owner_folder = gonk.add("writer", &["my-app=write"]);
     let adapter_folder = gonk.add_with(
@@ -455,6 +455,7 @@ fn a_digest_does_not_guard_against_a_new_claim() {
             &[("item", "1"), ("content", "other")],
         )
         .unwrap();
+    // A ledger with a claim guard should make the close below fail.
     let claimed = read();
     assert_eq!(claimed["item"]["claim"]["holder"], "other");
     assert_eq!(claimed["item"]["digest"], digest);
