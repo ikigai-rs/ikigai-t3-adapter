@@ -51,6 +51,8 @@ What T3 Code receives, and shows as the detail of a failure, one sentence each:
 | A query with too many brackets | The query has 401 opening brackets, and this adapter reads at most 128. | `tests/program.rs`, in part |
 | A query whose values nest too deep, or are too many or too long | The query comes to more than 2000 values once its variables are written out. | `tests/program.rs`, exact |
 | A query the schema does not have | This adapter, for T3 Code v0.1.17 and v0.1.18, cannot answer this query: and the GraphQL library's own sentence, which names the field, such as Unknown field "favoriteColor" on type "User". | `tests/operations.rs`, exact for one; in part for a filter |
+| Choosing Deferred | Defer this item in gonk, so nothing was written. | `deferred_state_refusals_and_other_transitions`, exact |
+| Choosing Open on an unclaimed deferred item | Resume this item in gonk, so nothing was written. | `deferred_state_refusals_and_other_transitions`, exact |
 | An unsupported change | Through T3, a gonk ledger takes comments and supported state changes only. Make this change on gonk's own page. | `tests/operations.rs`, exact |
 | A closing date | T3 receives the date supplied by gonk as completion for done, or cancellation for another closing reason. | `closing_dates_follow_the_closing_reason`; `each_workflow_state_is_the_one_the_item_is_in` covers absent dates |
 | A claim or a release of somebody else's claim, from the menu or the state | This item is claimed by sam, so nothing was written. Only they can release it, on gonk's page. | `another_persons_claim_is_never_taken_or_released`, exact; `t3_claims_renews_and_releases_its_own_claims_with_the_smallest_grant`, exact |
@@ -222,7 +224,7 @@ No conformance claim. The output has been tested for its words, and not with ass
 - An author can be `urn:iki:host:gonk:client:` and 64 characters, for what was filed with a certificate
   and no author's name. A screen reader spells that out for each such item and comment. The
   item gonk sends has no other name for it.
-- An item's state is a word as well as a color in T3. The five words are this program's, and T3 chooses
+- An item's state is a word as well as a color in T3. The six words are this program's, and T3 chooses
   how to show them.
 - The certificate's fingerprint is 64 characters, which a screen reader spells out. It is the last
   thing in its sentence, so it can be skipped.

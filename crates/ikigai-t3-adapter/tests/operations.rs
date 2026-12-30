@@ -914,3 +914,29 @@ fn a_state_write_that_times_out_may_have_been_written() {
     }
     assert_eq!(adapter.gonk.written().len(), 1);
 }
+
+#[test]
+fn deferred_state_refusals_and_other_transitions() {
+    let adapter = twelve();
+    adapter.gonk.items.lock().unwrap()[0].deferred = true;
+    assert_eq!(
+        state(&adapter, "gonk-deferred").refusal(),
+        "Defer this item in gonk, so nothing was written."
+    );
+    assert_eq!(
+        state(&adapter, "gonk-open").refusal(),
+        "Resume this item in gonk, so nothing was written."
+    );
+    assert!(adapter.gonk.written().is_empty());
+    for target in [
+        "gonk-claimed",
+        "gonk-done",
+        "gonk-duplicate",
+        "gonk-dropped",
+    ] {
+        let adapter = twelve();
+        adapter.gonk.items.lock().unwrap()[0].deferred = true;
+        done(state(&adapter, target));
+        assert_eq!(adapter.gonk.written().len(), 1, "{target}");
+    }
+}

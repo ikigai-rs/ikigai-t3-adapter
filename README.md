@@ -300,11 +300,17 @@ expired, and the claim stays until it is released or another person takes it ove
 | Team | A ledger |
 | Issue, such as `MYAPP-12` | Item 12 of that ledger |
 | Assignee | Whoever has claimed the item |
-| State Open or Claimed | An open item, without or with a claim |
+| State Open | An open item without a claim that is not deferred |
+| State Deferred | An open deferred item without a claim |
+| State Claimed | An open item with a claim, deferred or not |
 | State Done or Duplicate | An item closed as `done` or `duplicate` |
 | State Closed without work | An item closed for any other reason, or for none |
 | Labels, comments | The same |
 | Author, assignee, comment author | The name it was filed under, or the certificate it was filed with, by a name you can read |
+
+Deferred items remain in the open list. Defer or resume an item on gonk's page; choosing Deferred
+or choosing Open on a deferred, unclaimed item in T3 is refused without a write. Claiming or
+closing a deferred item follows the usual rules.
 
 "Assigned to me" is what `t3-adapter.viewer` has claimed, so set that to the name you claim items
 with. What this program claims from T3 is claimed under that name, so it is found there too. When gonk supplies a closing date, T3 receives it as the completion date for an item closed as done, or the cancellation date for any other closing reason.

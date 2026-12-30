@@ -361,6 +361,11 @@ impl Mutation {
         };
         let viewer = &ctx.data::<Site>()?.viewer;
         let state = match (&input.assignee_id, state_id) {
+            (MaybeUndefined::Undefined, Some("gonk-deferred")) => {
+                return Err(Error::new(
+                    "Defer this item in gonk, so nothing was written.",
+                ))
+            }
             (MaybeUndefined::Undefined, Some("gonk-open")) => State::Open,
             (MaybeUndefined::Undefined, Some("gonk-claimed")) => State::Claimed,
             (MaybeUndefined::Undefined, Some("gonk-done")) => State::Done,
@@ -822,6 +827,8 @@ pub struct WorkflowState {
 }
 
 impl WorkflowState {
+    const DEFERRED: WorkflowState =
+        WorkflowState::new(-1.0, "gonk-deferred", "Deferred", "backlog");
     const OPEN: WorkflowState = WorkflowState::new(0.0, "gonk-open", "Open", "unstarted");
     const CLAIMED: WorkflowState = WorkflowState::new(1.0, "gonk-claimed", "Claimed", "started");
     const DONE: WorkflowState = WorkflowState::new(2.0, "gonk-done", "Done", "completed");
@@ -829,7 +836,8 @@ impl WorkflowState {
         WorkflowState::new(3.0, "gonk-dropped", "Closed without work", "canceled");
     const DUPLICATE: WorkflowState =
         WorkflowState::new(4.0, "gonk-duplicate", "Duplicate", "duplicate");
-    const ALL: [WorkflowState; 5] = [
+    const ALL: [WorkflowState; 6] = [
+        WorkflowState::DEFERRED,
         WorkflowState::OPEN,
         WorkflowState::CLAIMED,
         WorkflowState::DONE,
@@ -854,6 +862,7 @@ impl WorkflowState {
     fn of(item: &Item) -> WorkflowState {
         match (item.status, item.closed_reason.as_deref()) {
             (Status::Open, _) if item.claim.is_some() => WorkflowState::CLAIMED,
+            (Status::Open, _) if item.deferred => WorkflowState::DEFERRED,
             (Status::Open, _) => WorkflowState::OPEN,
             (Status::Closed, Some("done")) => WorkflowState::DONE,
             (Status::Closed, Some("duplicate")) => WorkflowState::DUPLICATE,

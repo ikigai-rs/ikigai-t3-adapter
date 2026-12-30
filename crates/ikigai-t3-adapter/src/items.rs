@@ -60,6 +60,8 @@ pub struct Item {
     pub title: String,
     pub body: String,
     pub status: Status,
+    #[serde(default)]
+    pub deferred: bool,
     pub closed_reason: Option<String>,
     #[serde(default)]
     pub closed_at: Option<String>,

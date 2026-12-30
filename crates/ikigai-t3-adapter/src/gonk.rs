@@ -153,6 +153,11 @@ pub fn state_change(
     let own = |claim: &Claim| is_own(claim, viewer, principal);
     let awaits = item.awaiting.as_deref() == Some("dispatcher");
     match state {
+        State::Open if !closed && item.deferred && item.claim.is_none() => {
+            return Err(GonkError::new(
+                "Resume this item in gonk, so nothing was written.",
+            ));
+        }
         State::Claimed => {
             if closed {
                 return Err(GonkError::new(
