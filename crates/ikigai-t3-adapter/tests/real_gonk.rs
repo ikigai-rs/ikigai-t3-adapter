@@ -497,7 +497,7 @@ fn close_with_an_old_digest_releases_a_new_claim() {
     assert_eq!(read()["item"]["status"], "open");
     for (action, args) in [
         ("append", vec![("content", "Another item")]),
-        ("item:1", vec![("title", "Changed")]),
+        ("item:1", vec![("content", "Changed")]),
         ("claim", vec![("item", "1"), ("content", "other")]),
     ] {
         let iri = format!("urn:iki:ledger:my-app:{action}");
