@@ -903,3 +903,29 @@ fn a_release_with_the_close_grant_never_drops_another_certificates_claim() {
     assert!(matches!(answer, Err(Error::Conflict(_))), "{answer:?}");
     assert_eq!(read().claim.unwrap().principal, theirs.principal);
 }
+
+#[test]
+#[ignore = "needs the released ikigai-gonk; run with `cargo test --test real_gonk -- --ignored`"]
+fn deferred_item_is_in_the_open_list_and_on_its_page() {
+    let mut gonk = Gonk::scratch();
+    let writer = gonk.add("writer", &["my-app=write"]);
+    let folder = gonk.add("t3-adapter", &["my-app=read"]);
+    gonk.start();
+    let writer = Client::with(&writer, gonk.address);
+    writer.file("my-app", "Deferred item").unwrap();
+    writer
+        .issue(Verb::Sink, "urn:iki:ledger:my-app:defer", &[("item", "1")])
+        .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    configure(home.path(), &gonk, &folder);
+    let adapter = Serving::configured(home.path(), gonk);
+    let filter = json!({"team": {"key": {"eq": "MYAPP"}}, "state": {"type": {"nin": ["completed", "canceled", "duplicate"]}}});
+    let list = data(
+        &adapter,
+        "T3Issues",
+        json!({"first": 50, "after": null, "orderBy": "updatedAt", "filter": filter}),
+    );
+    assert_eq!(list["issues"]["nodes"][0]["state"]["id"], "gonk-deferred");
+    let issue = data(&adapter, "T3Issue", json!({"id": "MYAPP-1", "comments": 1}));
+    assert_eq!(issue["issue"]["state"]["id"], "gonk-deferred");
+}

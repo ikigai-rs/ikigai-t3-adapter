@@ -615,6 +615,7 @@ fn an_issue_is_the_item_with_all_of_its_text() {
     ] });
     let state = |id: &str, name: &str, kind: &str, position: f64| json!({ "id": id, "name": name, "type": kind, "position": position });
     let states = [
+        state("gonk-deferred", "Deferred", "backlog", -1.0),
         state("gonk-open", "Open", "unstarted", 0.0),
         state("gonk-claimed", "Claimed", "started", 1.0),
         state("gonk-done", "Done", "completed", 2.0),
@@ -645,7 +646,7 @@ fn an_issue_is_the_item_with_all_of_its_text() {
         "updatedAt": "2026-01-01T00:00:12Z",
         "completedAt": null,
         "canceledAt": null,
-        "state": states[1],
+        "state": states[2],
         "team": { "key": "MYAPP", "states": { "nodes": states } },
         "creator": user("robin"),
         "botActor": null,
@@ -862,7 +863,7 @@ fn a_read_that_failed_is_an_error_and_never_an_empty_list() {
 }
 
 #[test]
-fn a_team_has_the_labels_of_its_items_and_five_states() {
+fn a_team_has_the_labels_of_its_items_and_six_states() {
     let mut items: Vec<_> = (1..=3).map(|n| item(n, "An item")).collect();
     items[0].labels = vec!["ui".into(), "bug".into()];
     items[1].labels = vec!["bug".into()];
@@ -878,7 +879,7 @@ fn a_team_has_the_labels_of_its_items_and_five_states() {
     };
     assert_eq!(team["id"], "my-app");
     assert_eq!(team["key"], "MYAPP");
-    assert_eq!(team["states"]["nodes"].as_array().unwrap().len(), 5);
+    assert_eq!(team["states"]["nodes"].as_array().unwrap().len(), 6);
     assert_eq!(team["states"]["pageInfo"], last);
     let labels = json!({ "nodes": [label("bug"), label("ui")], "pageInfo": last });
     assert_eq!(team["labels"], labels);
@@ -1217,4 +1218,71 @@ fn certificates_are_shown_by_names_people_can_read_and_keep_their_ids() {
     let fourteen = adapter.data("T3Issue", json!({ "id": "MYAPP-14", "comments": 1 }));
     let lookalike = "urn:iki:host:gonk:client:not-a-fingerprint";
     assert_eq!(fourteen["issue"]["creator"], user(lookalike, lookalike));
+}
+
+#[test]
+fn deferred_gonk_item_appears_deferred() {
+    let value = json!({"number": 1, "iri": "urn:iki:ledger:my-app:item:01test1", "title": "Deferred", "body": "", "status": "open", "closed_reason": null, "labels": [], "author": null, "claim": null, "created": "2026-01-01T00:00:01Z", "modified": "2026-01-01T00:00:01Z", "comments": [], "deferred": true});
+    let item: Item = serde_json::from_value(value).unwrap();
+    let adapter = Adapter::start(FakeGonk::holding(vec![item]));
+    let data = adapter.data("T3Issues", listing(json!({})));
+    assert_eq!(data["issues"]["nodes"][0]["state"]["id"], "gonk-deferred");
+}
+
+#[test]
+fn deferred_does_not_override_claimed_or_closed_states() {
+    for deferred in [false, true] {
+        let mut rows = one_of_each();
+        for row in &mut rows {
+            row.deferred = deferred;
+        }
+        let adapter = Adapter::start(FakeGonk::holding(rows));
+        let data = adapter.data(
+            "T3Issues",
+            listing(json!({"state": {"type": {"nin": CLOSED}}})),
+        );
+        let nodes = data["issues"]["nodes"].as_array().unwrap();
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0]["state"]["id"], "gonk-claimed");
+        assert_eq!(
+            nodes[1]["state"]["id"],
+            if deferred {
+                "gonk-deferred"
+            } else {
+                "gonk-open"
+            }
+        );
+        let data = adapter.data(
+            "T3Issues",
+            listing(json!({"state": {"type": {"in": CLOSED}}})),
+        );
+        let ids: Vec<_> = data["issues"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["state"]["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "gonk-duplicate",
+                "gonk-dropped",
+                "gonk-dropped",
+                "gonk-dropped",
+                "gonk-done"
+            ]
+        );
+    }
+}
+
+#[test]
+fn missing_deferred_field_defaults_to_false() {
+    let value = json!({"number": 1, "iri": "urn:iki:ledger:my-app:item:01test1", "title": "Open", "body": "", "status": "open", "closed_reason": null, "labels": [], "author": null, "claim": null, "created": "2026-01-01T00:00:01Z", "modified": "2026-01-01T00:00:01Z", "comments": []});
+    let item: Item = serde_json::from_value(value).unwrap();
+    assert!(!item.deferred);
+    let adapter = Adapter::start(FakeGonk::holding(vec![item]));
+    assert_eq!(
+        adapter.data("T3Issues", listing(json!({})))["issues"]["nodes"][0]["state"]["id"],
+        "gonk-open"
+    );
 }

@@ -80,6 +80,7 @@ pub fn item(number: u64, title: &str) -> Item {
         title: title.to_string(),
         body: format!("The body of {title}."),
         status: Status::Open,
+        deferred: false,
         closed_reason: None,
         closed_at: None,
         digest: Some("test-digest".to_string()),
