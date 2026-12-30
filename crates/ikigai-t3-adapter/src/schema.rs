@@ -368,12 +368,20 @@ impl Mutation {
                 "Claim or release this item on gonk's page, so nothing was written.",
             ));
         }
-        let issue = look(ctx, &id).await?.ok_or_else(|| {
-            Error::new(format!(
+        let issue = look(ctx, &id)
+            .await
+            .map_err(|e| {
+                Error::new(format!(
+                    "{} The state change was not sent, so nothing was written.",
+                    e.message
+                ))
+            })?
+            .ok_or_else(|| {
+                Error::new(format!(
                 "The issue `{}` was not found in the ledgers T3 is shown, so nothing was written.",
                 brief(&id)
             ))
-        })?;
+            })?;
         let asked = ctx.data::<Asked>()?;
         let reads = ctx.data::<Reads>()?;
         match asked

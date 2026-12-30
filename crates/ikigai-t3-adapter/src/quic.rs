@@ -316,7 +316,9 @@ impl QuicGonk {
         let words = Some(e.to_string());
         let said = match e {
             Error::Denied(_) => format!("This program does not have the right to close or reopen items in `{ledger}`, so nothing was written. See Allow closing and reopening in the README."),
-            Error::Conflict(_) => "The item changed or a close condition did not hold, so nothing was written. Load the issue again.".to_string(),
+            Error::Conflict(message) if message.contains("expected digest") => "The item changed, so nothing was written. Load the issue again.".to_string(),
+            Error::Conflict(message) if message.contains("close condition") => "The item's close condition did not hold, so nothing was written. Check it on gonk's page.".to_string(),
+            Error::Conflict(_) => "gonk refused the state change, so nothing was written. Check the adapter's log for its reason.".to_string(),
             Error::NotFound(_) | Error::Gone(_) => "gonk has no such issue now, so nothing was written. Load the issue again.".to_string(),
             Error::MissingArgument(_) | Error::InvalidArgument { .. } | Error::Unresolved(_) | Error::Unsupported { .. } | Error::DepthExceeded { .. } | Error::Refused(_) | Error::RetryAfter { .. } => "gonk refused the state change, so nothing was written. Check the adapter's log for its reason.".to_string(),
             _ => return Unwritten::Unknown(GonkError { said: "The state change was sent and may have been written. Load the issue again before trying again.".to_string(), gonk: words }),

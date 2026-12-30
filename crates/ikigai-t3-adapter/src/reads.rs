@@ -321,7 +321,7 @@ impl Asked {
                 .await
             }
         };
-        match tokio::time::timeout_at(self.began + reads.patience, writing).await {
+        let answer = match tokio::time::timeout_at(self.began + reads.patience, writing).await {
             Ok(Ok(answer)) => answer,
             Ok(Err(_)) => Err(Unwritten::Unknown(GonkError::new(
                 "The state change may have been written. Load the issue again before trying again.",
@@ -337,7 +337,17 @@ impl Asked {
                     )))
                 }
             }
+        };
+        if let Err(why) = &answer {
+            if let Some(words) = &why.error().gonk {
+                log(&format!(
+                    "{} could not change the state in the ledger `{ledger}`, because gonk said: {}",
+                    operation(self.operation.as_deref()),
+                    cut(words, LOGGED)
+                ));
+            }
         }
+        answer
     }
 
     /// The only way to gonk: counted, timed, and on a thread that may block. `ledger` is the one

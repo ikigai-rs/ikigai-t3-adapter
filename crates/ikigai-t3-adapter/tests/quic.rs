@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use common::gonk_door::{write_bundle, Answer, GonkDoor, Write};
 use ikigai_core::Error;
-use ikigai_t3_adapter::gonk::{Comments, GonkError, Inventory, Items, Unwritten};
+use ikigai_t3_adapter::gonk::{Comments, GonkError, GonkState, Inventory, Items, State, Unwritten};
 use ikigai_t3_adapter::items::{Ask, Sort, Status};
 use ikigai_t3_adapter::quic::{QuicGonk, MAX_ANSWER, READ_LIMIT};
 use ikigai_t3_adapter::reads::MAX_READS;
@@ -665,4 +665,70 @@ fn a_comment_sent_without_an_answer_may_have_been_written() {
     };
     assert!(why.said.contains(&address.to_string()), "{why:?}");
     assert_eq!(written(&scene.door).len(), 1);
+}
+
+fn guarded_item() -> Value {
+    let mut row = item(12);
+    row["claim"] = Value::Null;
+    row["digest"] = json!(format!("sha256:{}", "a".repeat(64)));
+    json!({"schema": 1, "ledger": "my-app", "item": row})
+}
+
+#[test]
+fn state_write_sends_only_item_reason_and_the_read_digest() {
+    let scene = scene(Answer::Text(guarded_item().to_string()));
+    let id = "urn:iki:ledger:my-app:item:01test12";
+    assert_eq!(
+        scene.gonk.set_state("my-app", id, State::Done, "robin"),
+        Ok(())
+    );
+    assert_eq!(scene.door.opened.load(Ordering::SeqCst), 1);
+    assert_eq!(scene.door.asked(), 1);
+    assert_eq!(
+        written(&scene.door),
+        vec![vec![
+            "urn:iki:ledger:my-app:close".to_string(),
+            format!("if_digest=sha256:{}", "a".repeat(64)),
+            format!("item={id}"),
+            "reason=done".to_string()
+        ]]
+    );
+}
+
+#[test]
+fn state_write_outcomes_never_retry() {
+    let scene = scene_within(
+        Answer::Text(guarded_item().to_string()),
+        Duration::from_millis(500),
+    );
+    let id = "urn:iki:ledger:my-app:item:01test12";
+    let test = |write, expected: &str| {
+        *scene.door.write.lock().unwrap() = write;
+        let result = scene.gonk.set_state("my-app", id, State::Done, "robin");
+        assert_eq!(result.unwrap_err().error().said, expected);
+    };
+    test(Write::Refuses(|| Error::Denied("no grant".into())), "This program does not have the right to close or reopen items in `my-app`, so nothing was written. See Allow closing and reopening in the README.");
+    test(
+        Write::Refuses(|| Error::Conflict("expected digest changed".into())),
+        "The item changed, so nothing was written. Load the issue again.",
+    );
+    test(
+        Write::Refuses(|| Error::Conflict("close condition is not met".into())),
+        "The item's close condition did not hold, so nothing was written. Check it on gonk's page.",
+    );
+    test(Write::Silence(Duration::from_secs(2)), "The state change was sent and may have been written. Load the issue again before trying again.");
+    assert_eq!(scene.door.written().len(), 4);
+}
+
+#[test]
+fn state_read_failure_never_sends_a_write() {
+    let scene = scene(Answer::Denied("no read grant".to_string()));
+    let result = scene.gonk.set_state(
+        "my-app",
+        "urn:iki:ledger:my-app:item:01test12",
+        State::Done,
+        "robin",
+    );
+    assert!(matches!(result, Err(Unwritten::NotSent(_))));
+    assert!(scene.door.written().is_empty());
 }
