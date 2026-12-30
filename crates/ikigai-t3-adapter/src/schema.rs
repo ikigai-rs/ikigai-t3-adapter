@@ -54,6 +54,8 @@ pub struct Site {
     pub viewer: String,
     /// Where gonk's own pages are, with no slash at the end.
     pub page: String,
+    /// The IRI gonk gives this program's certificate, which T3 shows as the viewer.
+    pub principal: String,
 }
 
 /// Answers one request. A sentence is in the answer once, however many fields it is the answer to.
@@ -351,23 +353,35 @@ impl Mutation {
         if !input.title.is_undefined()
             || !input.description.is_undefined()
             || !input.label_ids.is_undefined()
-            || !input.assignee_id.is_undefined()
         {
             return unsupported_change();
         }
-        let state = match input.state_id.as_deref() {
-            Some("gonk-open") => State::Open,
-            Some("gonk-claimed") => State::Claimed,
-            Some("gonk-done") => State::Done,
-            Some("gonk-duplicate") => State::Duplicate,
-            Some("gonk-dropped") => State::Wontfix,
+        // `stateId: null` is a field too, and asks for nothing gonk has.
+        let state_id = match &input.state_id {
+            MaybeUndefined::Undefined => None,
+            MaybeUndefined::Null => return unsupported_change(),
+            MaybeUndefined::Value(state) => Some(state.as_str()),
+        };
+        let viewer = &ctx.data::<Site>()?.viewer;
+        let state = match (&input.assignee_id, state_id) {
+            (MaybeUndefined::Undefined, Some("gonk-open")) => State::Open,
+            (MaybeUndefined::Undefined, Some("gonk-claimed")) => State::Claimed,
+            (MaybeUndefined::Undefined, Some("gonk-done")) => State::Done,
+            (MaybeUndefined::Undefined, Some("gonk-duplicate")) => State::Duplicate,
+            (MaybeUndefined::Undefined, Some("gonk-dropped")) => State::Wontfix,
+            (MaybeUndefined::Null, None) => State::Unassigned,
+            (MaybeUndefined::Value(person), None) if *person == User::named(viewer).id.0 => {
+                State::Claimed
+            }
+            (MaybeUndefined::Value(_), None) => {
+                return Err(Error::new(format!(
+                    "Only {} can be assigned, which claims the item on gonk, so nothing was \
+                     written.",
+                    brief(viewer)
+                )))
+            }
             _ => return unsupported_change(),
         };
-        if state == State::Claimed {
-            return Err(Error::new(
-                "Claim or release this item on gonk's page, so nothing was written.",
-            ));
-        }
         let issue = look(ctx, &id)
             .await
             .map_err(|e| {
@@ -469,6 +483,23 @@ impl User {
             avatar_url: None,
         }
     }
+
+    /// A person or a certificate as gonk recorded it, under a name a person can read. This
+    /// program's own certificate is the viewer, and another is `client` and the first 12
+    /// characters of its fingerprint, which `ikigai-gonk client list` shows. The `id` keeps the
+    /// whole IRI, so two certificates are never one person.
+    pub fn shown(recorded: &str, site: &Site) -> User {
+        let shown = if recorded == site.principal {
+            site.viewer.clone()
+        } else {
+            crate::gonk::certificate_name(recorded)
+        };
+        User {
+            display_name: shown.clone(),
+            name: shown,
+            ..User::named(recorded)
+        }
+    }
 }
 
 #[derive(SimpleObject)]
@@ -511,11 +542,12 @@ impl Team {
         Ok(listed)
     }
 
-    /// gonk has no list of people.
-    async fn members(&self, first: i32) -> Result<UserConnection> {
-        page_size(first)?;
+    /// The viewer, and nobody else: the only person this program claims an item for.
+    async fn members(&self, ctx: &Context<'_>, first: i32) -> Result<UserConnection> {
+        let first = page_size(first)?;
+        let viewer = User::named(&ctx.data::<Site>()?.viewer);
         Ok(UserConnection {
-            nodes: Vec::new(),
+            nodes: std::iter::once(viewer).take(first).collect(),
             page_info: PageInfo::LAST,
         })
     }
@@ -596,13 +628,16 @@ impl Issue {
         DateTime(self.item.modified.clone())
     }
 
-    /// gonk's item does not say when it was closed.
     async fn completed_at(&self) -> Option<DateTime> {
-        None
+        (self.item.status == Status::Closed && self.item.closed_reason.as_deref() == Some("done"))
+            .then(|| self.item.closed_at.clone().map(DateTime))
+            .flatten()
     }
 
     async fn canceled_at(&self) -> Option<DateTime> {
-        None
+        (self.item.status == Status::Closed && self.item.closed_reason.as_deref() != Some("done"))
+            .then(|| self.item.closed_at.clone().map(DateTime))
+            .flatten()
     }
 
     async fn state(&self) -> WorkflowState {
@@ -613,8 +648,9 @@ impl Issue {
         Team(self.team.clone())
     }
 
-    async fn creator(&self) -> Option<User> {
-        self.item.author.as_deref().map(User::named)
+    async fn creator(&self, ctx: &Context<'_>) -> Result<Option<User>> {
+        let site = ctx.data::<Site>()?;
+        Ok(self.item.author.as_deref().map(|a| User::shown(a, site)))
     }
 
     async fn bot_actor(&self) -> Option<ActorBot> {
@@ -622,9 +658,10 @@ impl Issue {
     }
 
     /// Whoever has claimed the item.
-    async fn assignee(&self) -> Option<User> {
+    async fn assignee(&self, ctx: &Context<'_>) -> Result<Option<User>> {
         let claim = self.item.claim.as_ref();
-        claim.map(|claim| User::named(&claim.holder))
+        let site = ctx.data::<Site>()?;
+        Ok(claim.map(|claim| User::shown(&claim.holder, site)))
     }
 
     async fn reactions(&self) -> Vec<Reaction> {
@@ -750,8 +787,13 @@ impl Comment {
         Ok(format!("{}#{}", self.issue.page(ctx)?, self.comment().id))
     }
 
-    async fn user(&self) -> Option<User> {
-        self.comment().author.as_deref().map(User::named)
+    async fn user(&self, ctx: &Context<'_>) -> Result<Option<User>> {
+        let site = ctx.data::<Site>()?;
+        Ok(self
+            .comment()
+            .author
+            .as_deref()
+            .map(|a| User::shown(a, site)))
     }
 
     async fn bot_actor(&self) -> Option<ActorBot> {
@@ -1112,7 +1154,7 @@ pub struct IssueUpdateInput {
     pub description: MaybeUndefined<String>,
     pub label_ids: MaybeUndefined<Vec<String>>,
     pub assignee_id: MaybeUndefined<String>,
-    pub state_id: Option<String>,
+    pub state_id: MaybeUndefined<String>,
 }
 
 #[derive(InputObject)]

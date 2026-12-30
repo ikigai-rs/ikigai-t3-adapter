@@ -288,6 +288,14 @@ fn a_comment_gonk_does_not_answer_in_time_may_have_been_written() {
         "gonk did not answer within 1 seconds after the comment was sent, so it may have been \
          written. Load the issue again to see whether it was, before you write it a second time."
     );
+    // The held write records on the fake's own thread once the lock is let go, which may be after
+    // the reply arrived: wait for it, with a limit, and then make sure it was the only one.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while adapter.gonk.written().is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(adapter.gonk.written().len(), 1);
+    std::thread::sleep(Duration::from_millis(200));
     assert_eq!(adapter.gonk.written().len(), 1);
 }
 
@@ -575,6 +583,151 @@ fn state_only_update_closes_an_open_item() {
     );
 }
 
+fn assign(adapter: &Adapter, person: Value) -> common::Reply {
+    adapter
+        .call()
+        .graphql(
+            "T3IssueUpdate",
+            json!({ "id": "MYAPP-12", "input": { "assigneeId": person } }),
+        )
+        .send()
+}
+
+fn done(reply: common::Reply) {
+    assert_eq!(
+        reply.body["data"]["issueUpdate"]["success"], true,
+        "{:?}",
+        reply.body
+    );
+}
+
+#[test]
+fn claims_renews_and_releases_from_the_menu_and_from_the_state() {
+    let adapter = twelve();
+    let writes = |adapter: &Adapter| -> Vec<String> {
+        adapter.gonk.written().into_iter().map(|w| w.2).collect()
+    };
+    // Choosing nobody on a free item, and "Open" on one, write nothing.
+    done(assign(&adapter, Value::Null));
+    done(state(&adapter, "gonk-open"));
+    assert!(adapter.gonk.written().is_empty());
+    // The menu claims, and claiming again renews.
+    done(assign(&adapter, json!("author:robin")));
+    done(assign(&adapter, json!("author:robin")));
+    assert_eq!(writes(&adapter), ["claim as robin", "claim as robin"]);
+    let claim = adapter.gonk.items.lock().unwrap()[0].claim.clone().unwrap();
+    assert_eq!(claim.holder, "robin");
+    // Choosing nobody releases it, from the principal that was read.
+    done(assign(&adapter, Value::Null));
+    let ours = format!("release from {}", common::PRINCIPAL);
+    assert_eq!(writes(&adapter)[2], ours);
+    // The state does the same.
+    done(state(&adapter, "gonk-claimed"));
+    done(state(&adapter, "gonk-claimed"));
+    done(state(&adapter, "gonk-open"));
+    assert_eq!(
+        writes(&adapter)[3..],
+        ["claim as robin", "claim as robin", ours.as_str()]
+    );
+    // A claim gonk recorded with no principal, under the viewer's name, is the viewer's too.
+    adapter.gonk.items.lock().unwrap()[0].claim = common::claimed_by("robin");
+    done(state(&adapter, "gonk-open"));
+    assert_eq!(writes(&adapter)[6], "release from robin");
+    // A claim this certificate took under another name is renewed under that name.
+    let mut older = common::claimed_by("t3-adapter").unwrap();
+    older.principal = Some(common::PRINCIPAL.to_string());
+    adapter.gonk.items.lock().unwrap()[0].claim = Some(older);
+    done(state(&adapter, "gonk-claimed"));
+    assert_eq!(writes(&adapter)[7], "claim as t3-adapter");
+    done(assign(&adapter, Value::Null));
+    assert_eq!(writes(&adapter)[8], ours);
+    // The issue shows the viewer as its assignee, and "assigned to me" finds it.
+    done(assign(&adapter, json!("author:robin")));
+    let mine = json!({
+        "first": 50, "after": null, "orderBy": "updatedAt",
+        "filter": {
+            "team": { "key": { "eq": "MYAPP" } },
+            "assignee": { "displayName": { "eq": "robin" } },
+        },
+    });
+    let reply = adapter.call().graphql("T3Issues", mine).send();
+    let nodes = &reply.body["data"]["issues"]["nodes"];
+    assert_eq!(nodes[0]["identifier"], "MYAPP-12", "{}", reply.body);
+    assert_eq!(
+        nodes[0]["assignee"]["displayName"], "robin",
+        "{}",
+        reply.body
+    );
+}
+
+#[test]
+fn another_persons_claim_is_never_taken_or_released() {
+    let theirs = |principal: Option<&str>, holder: &str| {
+        let adapter = twelve();
+        let mut claim = common::claimed_by(holder).unwrap();
+        claim.principal = principal.map(str::to_string);
+        adapter.gonk.items.lock().unwrap()[0].claim = Some(claim);
+        adapter
+    };
+    let other =
+        "urn:iki:host:gonk:client:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+    for adapter in [
+        theirs(None, "sam"),
+        theirs(Some(other), "sam"),
+        // The viewer's name, taken by another certificate, is not the viewer's claim.
+        theirs(Some(other), "robin"),
+    ] {
+        let holder = adapter.gonk.items.lock().unwrap()[0]
+            .claim
+            .clone()
+            .unwrap()
+            .holder;
+        // Under the viewer's own name, the sentence says which certificate.
+        let who = match holder.as_str() {
+            "robin" => "robin from another certificate, client fedcba987654",
+            other => other,
+        };
+        let refused = format!(
+            "This item is claimed by {who}, so nothing was written. Only they can release it, \
+             on gonk's page."
+        );
+        assert_eq!(assign(&adapter, json!("author:robin")).refusal(), refused);
+        assert_eq!(state(&adapter, "gonk-claimed").refusal(), refused);
+        assert_eq!(assign(&adapter, Value::Null).refusal(), refused);
+        assert_eq!(state(&adapter, "gonk-open").refusal(), refused);
+        // gonk's write was never reached.
+        assert!(adapter.gonk.written().is_empty());
+        let item = adapter.gonk.items.lock().unwrap()[0].clone();
+        assert_eq!(item.claim.unwrap().holder, holder);
+    }
+}
+
+#[test]
+fn a_claim_is_refused_where_a_close_would_be() {
+    let adapter = twelve();
+    adapter.gonk.items.lock().unwrap()[0].awaiting = Some("dispatcher".to_string());
+    assert_eq!(
+        assign(&adapter, json!("author:robin")).refusal(),
+        "This item awaits its dispatcher, so nothing was written. Claim it on gonk's page."
+    );
+    {
+        let mut items = adapter.gonk.items.lock().unwrap();
+        items[0].awaiting = None;
+        items[0].status = ikigai_t3_adapter::items::Status::Closed;
+        items[0].closed_reason = Some("done".into());
+    }
+    assert_eq!(
+        state(&adapter, "gonk-claimed").refusal(),
+        "A closed item cannot be claimed, so nothing was written. Reopen it first."
+    );
+    // Somebody else cannot be assigned, because only the viewer is offered.
+    assert_eq!(
+        assign(&adapter, json!("author:sam")).refusal(),
+        "Only robin can be assigned, which claims the item on gonk, so nothing was written."
+    );
+    assert!(adapter.gonk.written().is_empty());
+}
+
 fn state(adapter: &Adapter, target: &str) -> common::Reply {
     adapter
         .call()
@@ -615,16 +768,7 @@ fn closes_each_reason_and_reopens() {
 #[test]
 fn refuses_states_that_cannot_be_changed_without_writing() {
     let adapter = twelve();
-    assert_eq!(
-        state(&adapter, "gonk-claimed").refusal(),
-        "Claim or release this item on gonk's page, so nothing was written."
-    );
-    assert_eq!(adapter.gonk.asked.load(Ordering::SeqCst), 0);
     adapter.gonk.items.lock().unwrap()[0].claim = common::claimed_by("sam");
-    assert_eq!(
-        state(&adapter, "gonk-open").refusal(),
-        "Claim or release this item on gonk's page, so nothing was written."
-    );
     assert_eq!(state(&adapter, "gonk-done").refusal(), "This item is claimed by sam, so nothing was written. Release the claim on gonk's page first.");
     assert!(adapter.gonk.written().is_empty());
     {
@@ -659,6 +803,8 @@ fn another_update_field_refuses_the_whole_request() {
         json!({"description": "x", "stateId": "gonk-done"}),
         json!({"labelIds": [], "stateId": "gonk-done"}),
         json!({"assigneeId": null, "stateId": "gonk-done"}),
+        json!({"assigneeId": null, "stateId": null}),
+        json!({"assigneeId": "author:robin", "stateId": null}),
     ] {
         let reply = adapter
             .call()
@@ -686,7 +832,7 @@ fn only_the_certificate_principal_or_legacy_viewer_is_our_claim() {
     {
         let mut items = adapter.gonk.items.lock().unwrap();
         let mut claim = common::claimed_by("someone").unwrap();
-        claim.principal = Some("urn:iki:host:gonk:client:test".into());
+        claim.principal = Some(common::PRINCIPAL.into());
         items[0].claim = Some(claim);
     }
     assert_eq!(
@@ -700,7 +846,7 @@ fn only_the_certificate_principal_or_legacy_viewer_is_our_claim() {
         claim.principal = Some("urn:iki:host:gonk:client:other".into());
         items[0].claim = Some(claim);
     }
-    assert_eq!(state(&adapter, "gonk-done").refusal(), "This item is claimed by robin, so nothing was written. Release the claim on gonk's page first.");
+    assert_eq!(state(&adapter, "gonk-done").refusal(), "This item is claimed by robin from another certificate, urn:iki:host:gonk:client:other, so nothing was written. Release the claim on gonk's page first.");
     assert!(adapter.gonk.written().is_empty());
 }
 

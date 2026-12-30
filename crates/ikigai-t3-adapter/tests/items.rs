@@ -883,7 +883,15 @@ fn a_team_has_the_labels_of_its_items_and_five_states() {
     let labels = json!({ "nodes": [label("bug"), label("ui")], "pageInfo": last });
     assert_eq!(team["labels"], labels);
     let none = json!({ "nodes": [], "pageInfo": last });
-    assert_eq!(team["members"], none);
+    // The viewer and nobody else, so T3's menu offers only "you".
+    let robin = json!({
+        "id": "author:robin", "name": "robin", "displayName": "robin", "email": "",
+        "avatarUrl": null,
+    });
+    assert_eq!(
+        team["members"],
+        json!({ "nodes": [robin], "pageInfo": last })
+    );
     assert_eq!(team["templates"], json!({ "nodes": [] }));
     assert_eq!(data["issueLabels"], none);
     let ask = Ask {
@@ -1040,9 +1048,18 @@ fn one_request_makes_three_reads_at_most() {
         "query T3Team{teams(first:250){nodes{...F}}} fragment F on Team{labels(first:1){nodes{id}}}"
             .to_string(),
     ] {
-        let (reply, reads) = asked(&query);
+        let before = adapter.gonk.asked.load(Ordering::SeqCst);
+        let reply = adapter.call().query(&query).send();
         assert_eq!(reply.refusal(), too_many);
-        assert_eq!(reads, MAX_READS_PER_REQUEST);
+        // The refusal can come before the fake has counted the last read it was given, which
+        // runs on a thread of its own: wait for it, with a limit, then make sure no more came.
+        let reads = || adapter.gonk.asked.load(Ordering::SeqCst) - before;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while reads() < MAX_READS_PER_REQUEST && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(reads(), MAX_READS_PER_REQUEST);
     }
     // The same read under twenty names is one.
     let same = many(|_| {
@@ -1128,4 +1145,76 @@ fn a_request_is_not_waited_for_longer_because_it_reads_more() {
         "gonk did not answer within 1 seconds. Try again in a moment."
     );
     assert!(began.elapsed() < Duration::from_millis(1_400));
+}
+
+#[test]
+fn closing_dates_follow_the_closing_reason() {
+    let date = "2026-12-29T12:34:56Z";
+    let items = [Some("done"), Some("duplicate"), None]
+        .into_iter()
+        .enumerate()
+        .map(|(i, reason)| Item {
+            status: Status::Closed,
+            closed_reason: reason.map(str::to_string),
+            closed_at: Some(date.to_string()),
+            ..item(i as u64 + 1, "Closed")
+        })
+        .collect();
+    let adapter = Adapter::start(FakeGonk::holding(items));
+    let data = adapter.data("T3Issues", listing(json!({})));
+    for issue in data["issues"]["nodes"].as_array().unwrap() {
+        if issue["number"].as_f64() == Some(1.0) {
+            assert_eq!(issue["completedAt"], date);
+            assert!(issue["canceledAt"].is_null());
+        } else {
+            assert!(issue["completedAt"].is_null());
+            assert_eq!(issue["canceledAt"], date);
+        }
+    }
+}
+
+#[test]
+fn certificates_are_shown_by_names_people_can_read_and_keep_their_ids() {
+    let other = format!(
+        "urn:iki:host:gonk:client:{}",
+        "fedcba987654".repeat(5) + "3210"
+    );
+    let mut said = comments(2);
+    said[0].author = Some(common::PRINCIPAL.to_string());
+    said[1].author = Some(other.clone());
+    let filed = Item {
+        author: Some(other.clone()),
+        claim: claimed_by(&other),
+        comments: said,
+        ..item(12, "Filed by a client")
+    };
+    let ours = Item {
+        author: Some(common::PRINCIPAL.to_string()),
+        ..item(13, "Filed by this program")
+    };
+    let lookalike = Item {
+        author: Some("urn:iki:host:gonk:client:not-a-fingerprint".to_string()),
+        ..item(14, "Filed under a name")
+    };
+    let adapter = Adapter::start(FakeGonk::holding(vec![filed, ours, lookalike]));
+    let user = |id: &str, name: &str| {
+        json!({
+            "id": format!("author:{id}"), "name": name, "displayName": name, "email": "",
+            "avatarUrl": null,
+        })
+    };
+    let client = user(&other, "client fedcba987654");
+    let robin = user(common::PRINCIPAL, "robin");
+    let twelve = adapter.data("T3Issue", json!({ "id": "MYAPP-12", "comments": 50 }));
+    assert_eq!(twelve["issue"]["creator"], client);
+    assert_eq!(twelve["issue"]["assignee"], client);
+    let said = &twelve["issue"]["comments"]["nodes"];
+    assert_eq!(said[0]["user"], robin);
+    assert_eq!(said[1]["user"], client);
+    let thirteen = adapter.data("T3Issue", json!({ "id": "MYAPP-13", "comments": 50 }));
+    assert_eq!(thirteen["issue"]["creator"], robin);
+    // A name that only looks like a certificate's is shown as it was written.
+    let fourteen = adapter.data("T3Issue", json!({ "id": "MYAPP-14", "comments": 1 }));
+    let lookalike = "urn:iki:host:gonk:client:not-a-fingerprint";
+    assert_eq!(fourteen["issue"]["creator"], user(lookalike, lookalike));
 }

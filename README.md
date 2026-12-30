@@ -2,8 +2,9 @@
 
 Shows [gonk](https://github.com/ikigai-rs/ikigai-gonk) ledgers in the Issues panel of
 [T3 Code](https://github.com/pingdotgg/t3code), with no change to T3 and none to gonk. It reads, and
-it can write comments and close or reopen items where the grant allows it; see
-[Allow comments](#allow-comments) and [Allow closing and reopening](#allow-closing-and-reopening).
+where the grant allows it, it can write comments, close or reopen items, and claim or release them;
+see [Allow comments](#allow-comments), [Allow closing and reopening](#allow-closing-and-reopening)
+and [Allow claiming and releasing](#allow-claiming-and-releasing).
 Other changes are made on gonk's own page.
 
 ## If T3 says "Linear rejected the API key"
@@ -38,8 +39,8 @@ change refused. Nobody has run it with `v0.1.18` yet. These have not been tried 
 - the order of comments past the newest 50
 - starting a thread from an item
 - using T3 with the keyboard alone
-- writing a comment or changing an item state from T3: these are tested against real gonk, but not
-  yet in T3's panel
+- writing a comment, changing an item state, or claiming and releasing from T3: these are tested
+  against real gonk, but not yet in T3's panel
 
 ## How it works
 
@@ -188,7 +189,7 @@ ikigai-gonk client add t3-adapter --ledger my-app=read \
   --scope urn:cap:store:write:graph:urn:iki:ledger:graph:my-app
 ```
 
-- That grant can comment in `my-app`, and cannot claim, close, file or edit there.
+- That grant can comment in `my-app`, and cannot claim, release, close, file or edit there.
 - A grant that exists already needs `--force`, which writes the whole new list: name every ledger
   again, with `=read`, and the two scopes for each ledger T3 may comment in. `--print` shows the
   result and writes nothing.
@@ -239,7 +240,7 @@ ikigai-gonk client add t3-adapter --ledger my-app=read \
 
 To keep comments as well, include the comment scope from [Allow comments](#allow-comments). An
 existing grant needs `--force`: name every ledger and every scope to keep. Reopening needs no scope
-beyond these two. This grant cannot file, edit or claim, but closing an item releases its claim,
+beyond these two. This grant cannot file, edit, claim or release, but closing an item releases its claim,
 including another person's claim; the adapter never sends a release and refuses a close when its
 latest read shows somebody else's claim or the item awaiting its dispatcher.
 
@@ -251,9 +252,46 @@ If another person claims the item in the short moment between that read and the 
 can still succeed and end that claim. gonk records a comment naming whose claim ended, and the item
 can be reopened.
 
-Choose Done, Duplicate or Closed without work to close, and Open to reopen. Claiming or releasing,
-and changing a closed item's reason, are done on gonk's page; reopen an item before closing it for
-another reason. A write is sent once. If its answer is lost, load the issue again before trying.
+Choose Done, Duplicate or Closed without work to close, and Open to reopen. Changing a closed
+item's reason is done on gonk's page; reopen an item before closing it for another reason. A write
+is sent once. If its answer is lost, load the issue again before trying.
+
+## Allow claiming and releasing
+
+Claiming and releasing are off until the grant allows them. On gonk's machine, give a certificate
+read access and these two scopes for each ledger whose items T3 may claim:
+
+```sh
+ikigai-gonk client add t3-adapter --ledger my-app=read \
+  --scope urn:cap:ledger:claim:my-app \
+  --scope urn:cap:store:write:graph:urn:iki:ledger:graph:my-app
+```
+
+Neither scope works without the other. To keep comments, or closing and reopening, include their
+scopes too; an existing grant needs `--force`, naming every ledger and every scope to keep. This
+grant cannot file, edit or close.
+
+- **Claim.** Choose yourself in the assignee menu, or the state Claimed. T3's menu offers only
+  you, `t3-adapter.viewer`. The claim is taken with that name as its holder, recorded under this
+  program's certificate.
+- **Release.** Choose nobody in the assignee menu, or the state Open on a claimed item.
+- **Only your own claim.** A claim is yours when gonk recorded it under this program's
+  certificate, or recorded no certificate and its holder is `t3-adapter.viewer`. Anybody else's
+  claim, even one under your name from another certificate, is neither taken nor released: T3 says
+  who holds it, and nothing is sent to gonk. The release names the certificate it read, so if the
+  claim changed hands in the meantime gonk refuses it, and the new claim stays.
+- **Not every item can be claimed.** A closed item is not claimed: reopen it first. An item awaiting
+  its dispatcher is claimed on gonk's page. If gonk says the item is not ready, or is offered to
+  somebody waiting for it, T3 says so and nothing is written. This program never asks gonk to
+  claim early or to take over a claim. gonk lets a certificate that can also close items claim one
+  that is offered to somebody waiting, and says nothing of it. Leave out the close scope if people
+  wait for items in that ledger.
+
+**How long a claim lasts.** A claim from T3 lasts `t3-adapter.claim-lease`, 7 days unless set. T3's
+menus cannot renew one: choosing yourself again on an item you hold clears the choice, which
+releases it. For longer work, set a longer lease. A program that asks for the state Claimed on an
+item you hold does renew it, for the whole lease from then. When the lease runs out, the item is not free by itself: gonk shows the lease as
+expired, and the claim stays until it is released or another person takes it over on gonk's page.
 
 ## What T3 shows
 
@@ -266,14 +304,18 @@ another reason. A write is sent once. If its answer is lost, load the issue agai
 | State Done or Duplicate | An item closed as `done` or `duplicate` |
 | State Closed without work | An item closed for any other reason, or for none |
 | Labels, comments | The same |
-| Author | The name it was filed under, or the certificate it was filed with |
+| Author, assignee, comment author | The name it was filed under, or the certificate it was filed with, by a name you can read |
 
 "Assigned to me" is what `t3-adapter.viewer` has claimed, so set that to the name you claim items
-with. gonk does not say when an item was closed, so T3 is given no such date.
+with. What this program claims from T3 is claimed under that name, so it is found there too. When gonk supplies a closing date, T3 receives it as the completion date for an item closed as done, or the cancellation date for any other closing reason.
 
-**Some authors are not names.** What was filed over QUIC with a certificate, and with no author named,
-shows as `urn:iki:host:gonk:client:` and the 64 characters of that certificate's fingerprint. The
-item gonk sends has no other name for it.
+**Certificates by a name you can read.** gonk records what was written over QUIC with a certificate,
+and with no author named, as `urn:iki:host:gonk:client:` and the 64 characters of that
+certificate's fingerprint. T3 shows this program's own certificate as `t3-adapter.viewer`, and any
+other as `client` and the first 12 characters of its fingerprint, such as `client 0123456789ab`, in
+authors, assignees and comment authors. To see whose it is, run `ikigai-gonk client list` on gonk's
+machine and find the certificate whose fingerprint begins with those 12 characters. The whole IRI
+stays in the person's id, so two certificates are never shown as one person.
 
 **Text is shown as it was written.** The program sends an item's body and comments to T3 unchanged,
 and T3 shows them as Markdown. T3 removes unsafe HTML and links such as `javascript:`. It
@@ -293,8 +335,8 @@ given by date, so it need not be at the top.
 **The labels T3 offers** are those on the 500 items that changed last, because gonk has no list of
 labels. In a larger ledger T3 says that there are more.
 
-**T3's pickers offer less than gonk has.** gonk has no list of people, so T3's assignee picker is empty.
-You can choose "Assigned to me" and no one else. A label T3 was not offered cannot be picked either.
+**T3's pickers offer less than gonk has.** gonk has no list of people, so T3's assignee picker offers
+you alone, and choosing you claims the item. You can filter by "Assigned to me" and no one else. A label T3 was not offered cannot be picked either.
 A label that can be picked finds every item with it, however old.
 
 **What gonk cannot be asked is refused, not ignored.** gonk's lists cannot be filtered by author or by
@@ -383,13 +425,14 @@ A new T3 release may change its queries, or stop reading `T3CODE_LINEAR_API_URL`
 
 ## What does not work
 
-- T3 can comment and close or reopen items only where the grant allows it. Claiming, releasing,
-  filing and editing are done on gonk's own page.
+- T3 can comment, close or reopen, and claim or release its own claims, only where the grant allows
+  it. Filing and editing, and another person's claim, are done on gonk's own page.
 - A comment from T3 carries this program's name in gonk, not the person's. See
   [Allow comments](#allow-comments).
-- An item's closing date, its history, reactions and attachments are empty, because gonk has none
-  of them to give.
-- T3's assignee picker is empty, and lists cannot be filtered by author or by who was mentioned.
+- An item's history, reactions and attachments are empty, because gonk has none of them to give.
+  Its closing date is empty when gonk sends none.
+- T3's assignee picker offers only you, and lists cannot be filtered by author or by who was
+  mentioned.
 - Only T3 Code `v0.1.17` and `v0.1.18` are supported, and only `v0.1.17` has been run with it.
 
 ## Commands
@@ -416,6 +459,7 @@ with `--config-home`):
 | `t3-adapter.gonk` | `"127.0.0.1:1062"` | The address and port of gonk's QUIC door. An IP address, not a host name. |
 | `t3-adapter.cert-dir` | `"t3-adapter/gonk"` | The folder `ikigai-gonk client add` made: `client.crt`, `client.key` and `server.crt`. |
 | `t3-adapter.server-cert` | `server.crt` in that folder | gonk's certificate, if it is somewhere else. |
+| `t3-adapter.claim-lease` | `"7d"` | How long a claim from T3 lasts, such as `"36h"` or `"P2D"`: from a minute to ten years. See [Allow claiming and releasing](#allow-claiming-and-releasing). |
 | `t3-adapter.gonk-page` | `"http://localhost:1062"`, or the address and port of `t3-adapter.gonk` | Where gonk's own pages are, for the links T3 opens. A program from before this setting does not start with it. |
 
 A path starts from the config home, unless it is absolute or starts with `~/`.
@@ -437,7 +481,8 @@ nothing is closed after 10 seconds.
 It answers only the 12 operations T3 `v0.1.17` and `v0.1.18` send, by their names. It makes at most three reads of
 gonk for one request, waits 15 seconds for them together, and sends an answer of at most 4 MiB.
 
-Changes other than comments and supported state updates are refused without reaching gonk. An
+Changes other than comments, supported state updates, and claiming or releasing for yourself are
+refused without reaching gonk. An
 update containing another field is refused whole. A comment or state write is sent only to an item
 of a ledger T3 is shown, at most one write per request, and gonk refuses it unless the grant allows
 it. This program never uses gonk's own socket, which carries the owner's whole authority.
@@ -461,7 +506,9 @@ The key itself is not stored. `t3-adapter/key.json` in the config home, readable
 holds its SHA-256 and its expiry.
 
 **What the key allows.** The key lets its presenter on this machine read what the grant reads,
-comment where allowed, and close or reopen where allowed, as this program's certificate. It is
+comment where allowed, close or reopen where allowed, and claim or release this program's own
+claims where allowed, as this program's certificate. A copied key cannot file or edit, and cannot
+take or release another person's claim through this program. It is
 accepted only on `127.0.0.1`, from something that is not a browser, for 90 days, and a new key
 replaces it at once. A copied key can be used while `serve` runs; if it may have been copied, run
 `ikigai-t3-adapter key new`.
