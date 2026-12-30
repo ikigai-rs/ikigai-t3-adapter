@@ -9,24 +9,24 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_graphql::{
-    scalar, Context, EmptySubscription, Enum, Error, InputObject, Object, Request, Response,
-    Result, Schema, SimpleObject, Value, ID,
+    scalar, Context, EmptySubscription, Enum, Error, InputObject, MaybeUndefined, Object, Request,
+    Response, Result, Schema, SimpleObject, Value, ID,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::cursor;
 use crate::drift::Validation;
 use crate::filter::{self, Wanted};
-use crate::gonk::{Gonk, GonkError, Team as GonkTeam, NOT_SENT};
+use crate::gonk::{Gonk, GonkError, State, Team as GonkTeam, NOT_SENT};
 use crate::items::{Item, Sort, Status, MAX_NUMBER};
 use crate::reads::ONE_COMMENT;
 use crate::reads::{About, Asked, Charge, Reads, FIELD, PATIENCE};
 use crate::text::brief;
 
-/// Answers every mutation but a comment.
-pub const ONLY_COMMENTS: &str =
-    "Through T3, a gonk ledger takes comments and no other change. Make this change on gonk's own \
-     page.";
+/// Answers a mutation this adapter does not support.
+pub const UNSUPPORTED_CHANGE: &str =
+    "Through T3, a gonk ledger takes comments and supported state changes only. Make this change \
+     on gonk's own page.";
 
 /// Answers a comment with no text in it.
 pub const EMPTY_COMMENT: &str =
@@ -81,8 +81,8 @@ pub fn schema_with_patience(gonk: Arc<dyn Gonk>, site: Site, patience: Duration)
         .finish()
 }
 
-fn only_comments<T>() -> Result<T> {
-    Err(Error::new(ONLY_COMMENTS))
+fn unsupported_change<T>() -> Result<T> {
+    Err(Error::new(UNSUPPORTED_CHANGE))
 }
 
 fn said(why: GonkError) -> Error {
@@ -339,15 +339,74 @@ pub struct Mutation;
 impl Mutation {
     async fn issue_create(&self, input: IssueCreateInput) -> Result<IssuePayload> {
         let _ = input;
-        only_comments()
+        unsupported_change()
     }
 
-    async fn issue_update(&self, id: String, input: IssueUpdateInput) -> Result<IssuePayload> {
-        let _ = (id, input);
-        only_comments()
+    async fn issue_update(
+        &self,
+        ctx: &Context<'_>,
+        id: String,
+        input: IssueUpdateInput,
+    ) -> Result<IssuePayload> {
+        if !input.title.is_undefined()
+            || !input.description.is_undefined()
+            || !input.label_ids.is_undefined()
+            || !input.assignee_id.is_undefined()
+        {
+            return unsupported_change();
+        }
+        let state = match input.state_id.as_deref() {
+            Some("gonk-open") => State::Open,
+            Some("gonk-claimed") => State::Claimed,
+            Some("gonk-done") => State::Done,
+            Some("gonk-duplicate") => State::Duplicate,
+            Some("gonk-dropped") => State::Wontfix,
+            _ => return unsupported_change(),
+        };
+        if state == State::Claimed {
+            return Err(Error::new(
+                "Claim or release this item on gonk's page, so nothing was written.",
+            ));
+        }
+        let issue = look(ctx, &id)
+            .await
+            .map_err(|e| {
+                Error::new(format!(
+                    "{} The state change was not sent, so nothing was written.",
+                    e.message
+                ))
+            })?
+            .ok_or_else(|| {
+                Error::new(format!(
+                "The issue `{}` was not found in the ledgers T3 is shown, so nothing was written.",
+                brief(&id)
+            ))
+            })?;
+        let asked = ctx.data::<Asked>()?;
+        let reads = ctx.data::<Reads>()?;
+        match asked
+            .set_state(
+                reads,
+                &issue.team.ledger,
+                &issue.item.iri,
+                state,
+                &ctx.data::<Site>()?.viewer,
+            )
+            .await
+        {
+            Ok(()) => Ok(IssuePayload {
+                success: true,
+                issue: None,
+            }),
+            Err(crate::gonk::Unwritten::NotSent(e)) => Err(Error::new(format!(
+                "{} The state change was not sent, so nothing was written.",
+                e.said
+            ))),
+            Err(e) => Err(Error::new(e.error().said.clone())),
+        }
     }
 
-    /// The one write. The text is sent as it came, and only to an issue T3 is shown.
+    /// The text is sent as it came, and only to an issue T3 is shown.
     async fn comment_create(
         &self,
         ctx: &Context<'_>,
@@ -379,12 +438,12 @@ impl Mutation {
 
     async fn reaction_create(&self, input: ReactionCreateInput) -> Result<ReactionPayload> {
         let _ = input;
-        only_comments()
+        unsupported_change()
     }
 
     async fn reaction_delete(&self, id: String) -> Result<DeletePayload> {
         let _ = id;
-        only_comments()
+        unsupported_change()
     }
 }
 
@@ -1049,10 +1108,10 @@ pub struct IssueCreateInput {
 
 #[derive(InputObject)]
 pub struct IssueUpdateInput {
-    pub title: Option<String>,
-    pub description: Option<String>,
-    pub label_ids: Option<Vec<String>>,
-    pub assignee_id: Option<String>,
+    pub title: MaybeUndefined<String>,
+    pub description: MaybeUndefined<String>,
+    pub label_ids: MaybeUndefined<Vec<String>>,
+    pub assignee_id: MaybeUndefined<String>,
     pub state_id: Option<String>,
 }
 

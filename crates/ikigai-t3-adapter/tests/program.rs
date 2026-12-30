@@ -131,7 +131,7 @@ fn a_port_in_use_and_an_unknown_command_are_said_in_words() {
     assert_eq!(unknown.status.code(), Some(2));
     let said = text(&unknown.stderr);
     let start =
-        "`start` is not a command.\n\nShows gonk ledgers in T3 Code's Issues panel, where the only change is a comment.\n";
+        "`start` is not a command.\n\nShows gonk ledgers in T3 Code's Issues panel, with comments and guarded state changes.\n";
     assert!(said.starts_with(start), "{said}");
 }
 
@@ -623,7 +623,7 @@ fn variables_that_nest_or_multiply_are_refused_before_they_are_written_out() {
     let description = json!({ "id": "MYAPP-12", "input": { "description": "x".repeat(60_000) } });
     let reply = serving.call().graphql("T3IssueUpdate", description).send();
     let read_only =
-        "Through T3, a gonk ledger takes comments and no other change. Make this change \
+        "Through T3, a gonk ledger takes comments and supported state changes only. Make this change \
                      on gonk's own page.";
     assert_eq!(reply.refusal(), read_only);
     let deepest = issues(
@@ -677,7 +677,7 @@ fn items(unreadable: usize) -> Answer {
     let time = "2026-01-01T00:00:00.000Z";
     let item = json!({
         "number": 1, "iri": "urn:iki:ledger:my-app:item:01test1", "title": "An item", "body": "",
-        "status": "open", "closed_reason": null, "labels": [], "author": null, "claim": null,
+        "status": "open", "closed_reason": null, "digest": format!("sha256:{}", "a".repeat(64)), "labels": [], "author": null, "claim": null,
         "created": time, "modified": time, "comments": [{
             "id": "urn:iki:ledger:my-app:comment:01test", "author": null, "time": time, "text": "",
         }],
@@ -1106,4 +1106,26 @@ fn a_changed_operation_is_answered_and_said_once_for_each_form() {
     let twice = pinned.replacen("urlKey", "urlKey\n    urlKey", 1);
     assert_eq!(said(&twice).as_deref(), Some(sentence));
     assert_eq!(said(&twice), None);
+}
+
+#[test]
+fn a_state_refusal_is_logged_without_control_characters() {
+    use ikigai_core::Error;
+    let home = tempfile::tempdir().unwrap();
+    let serving = Serving::over(home.path(), GonkDoor::open(items(0)));
+    *serving.gonk.write.lock().unwrap() =
+        Write::Refuses(|| Error::Denied("refused\u{1b}[2J".into()));
+    let reply = serving
+        .call()
+        .graphql(
+            "T3IssueUpdate",
+            json!({"id":"MYAPP-1", "input":{"stateId":"gonk-done"}}),
+        )
+        .send();
+    assert_eq!(reply.refusal(), "This program does not have the right to close or reopen items in `my-app`, so nothing was written; see Allow closing and reopening in the README.");
+    let said = serving.later.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(said.starts_with("T3's `T3IssueUpdate` could not change the state in the ledger `my-app`, because gonk said: "), "{said}");
+    assert!(said.contains("\\u{1b}"), "{said}");
+    assert!(!said.contains('\u{1b}'));
+    assert_eq!(serving.gonk.written().len(), 1);
 }

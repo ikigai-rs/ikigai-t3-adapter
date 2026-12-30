@@ -1,8 +1,7 @@
 //! The connection to gonk: QUIC, with a client certificate that gonk enrolled for this program.
 //!
-//! gonk decides what the certificate may read, and whether it may comment. This program never uses
-//! the owner's socket, which would carry the owner's whole authority, and it asks for nothing but
-//! reads and comments.
+//! gonk decides what the certificate may read and whether it may comment or change state. This
+//! program never uses the owner's socket, which would carry the owner's whole authority.
 
 use std::fmt::Display;
 use std::io::{ErrorKind, Read};
@@ -17,7 +16,10 @@ use ikigai_quic::{Identity, QuicResolver};
 use serde::Deserialize;
 use tokio::sync::Semaphore;
 
-use crate::gonk::{may_have_been_written, Comments, GonkError, Inventory, Items, Unwritten};
+use crate::gonk::{
+    may_have_been_written, state_change, Comments, GonkError, GonkState, Inventory, Items, State,
+    Unwritten,
+};
 use crate::items::{Ask, Item, Page, Sort, Status, MAX_NUMBER};
 use crate::reads::MAX_READS;
 use crate::text::brief;
@@ -309,7 +311,21 @@ impl QuicGonk {
         }
     }
 
-    /// This is the only place a read of gonk is made. [`write`](Self::write) makes the one write.
+    fn state_unwritten(&self, e: &Error, ledger: &str) -> Unwritten {
+        let words = Some(e.to_string());
+        let said = match e {
+            Error::Denied(_) => format!("This program does not have the right to close or reopen items in `{ledger}`, so nothing was written; see Allow closing and reopening in the README."),
+            Error::Conflict(message) if message.contains("expected digest") => "The item changed, so nothing was written; load the issue again.".to_string(),
+            Error::Conflict(message) if message.contains("close condition") => "The item's close condition did not hold, so nothing was written; check it on gonk's page.".to_string(),
+            Error::Conflict(_) => "gonk refused the state change, so nothing was written. Check the adapter's log for its reason.".to_string(),
+            Error::NotFound(_) | Error::Gone(_) => "gonk has no such issue now, so nothing was written. Load the issue again.".to_string(),
+            Error::MissingArgument(_) | Error::InvalidArgument { .. } | Error::Unresolved(_) | Error::Unsupported { .. } | Error::DepthExceeded { .. } | Error::Refused(_) | Error::RetryAfter { .. } => "gonk refused the state change, so nothing was written. Check the adapter's log for its reason.".to_string(),
+            _ => return Unwritten::Unknown(GonkError { said: "The state change was sent and may have been written. Load the issue again before trying again.".to_string(), gonk: words }),
+        };
+        Unwritten::Refused(GonkError { said, gonk: words })
+    }
+
+    /// Reads a resource over an established connection.
     fn ask(
         &self,
         connection: &QuicResolver,
@@ -359,6 +375,10 @@ impl QuicGonk {
     /// `ikigai-quic` gives up connecting after 5 seconds.
     fn connect(&self) -> Result<QuicResolver, GonkError> {
         let with = self.files.load().map_err(GonkError::new)?;
+        self.connect_certificate(&with)
+    }
+
+    fn connect_certificate(&self, with: &Certificate) -> Result<QuicResolver, GonkError> {
         ikigai_quic::connect_with(self.address, &with.identity, &with.server, self.limit).map_err(
             |e| match e.kind() {
                 ErrorKind::TimedOut => self.silent(),
@@ -639,6 +659,110 @@ impl Items for QuicGonk {
 impl Comments for QuicGonk {
     fn comment(&self, ledger: &str, item: &str, text: &str) -> Result<(), Unwritten> {
         self.write(ledger, item, text)
+    }
+}
+
+impl GonkState for QuicGonk {
+    fn set_state(
+        &self,
+        ledger: &str,
+        item: &str,
+        state: State,
+        viewer: &str,
+    ) -> Result<(), Unwritten> {
+        let until = Instant::now() + self.limit;
+        let place = loop {
+            match Arc::clone(&self.places).try_acquire_owned() {
+                Ok(place) => break place,
+                Err(_) if Instant::now() >= until => return Err(Unwritten::NotSent(self.silent())),
+                Err(_) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        };
+        let sent = Arc::new(Mutex::new(Sent::No));
+        let shared = Arc::clone(&sent);
+        let (tell, told) = mpsc::channel();
+        let (gonk, ledger, item, viewer) = (
+            self.clone(),
+            ledger.to_owned(),
+            item.to_owned(),
+            viewer.to_owned(),
+        );
+        std::thread::spawn(move || {
+            let _place = place;
+            let perform = || -> Result<(), Unwritten> {
+                let cert = gonk
+                    .files
+                    .load()
+                    .map_err(|e| Unwritten::NotSent(GonkError::new(e)))?;
+                let principal = format!("urn:iki:host:gonk:client:{}", cert.fingerprint);
+                let connection = gonk
+                    .connect_certificate(&cert)
+                    .map_err(Unwritten::NotSent)?
+                    .with_call_timeout(Some(left(until)));
+                let result = gonk
+                    .ask(&connection, &item, Vec::new(), until, Doing::Item)
+                    .map_err(Unwritten::NotSent)?;
+                let Answered::Json(json) = result else {
+                    return Err(Unwritten::Refused(GonkError::new(
+                        "gonk has no such issue now, so nothing was written. Load the issue again.",
+                    )));
+                };
+                let doc: ItemDocument =
+                    document("gonk's item", &json).map_err(Unwritten::NotSent)?;
+                if doc.ledger != ledger || doc.item.iri != item {
+                    return Err(Unwritten::NotSent(unreadable(
+                        "gonk's item",
+                        "it is not the item asked for",
+                    )));
+                }
+                let action = state_change(&doc.item, state, &viewer, &principal)
+                    .map_err(Unwritten::Refused)?;
+                let Some(action) = action else {
+                    return Ok(());
+                };
+                let digest = doc.item.digest.as_ref().ok_or_else(|| {
+                    Unwritten::NotSent(unreadable("gonk's item", "it has no digest"))
+                })?;
+                let endpoint = if action == "reopen" {
+                    "reopen"
+                } else {
+                    "close"
+                };
+                let iri = Iri::parse(format!("urn:iki:ledger:{ledger}:{endpoint}"))
+                    .map_err(|e| Unwritten::NotSent(gonk.answered(&e)))?;
+                let mut request = Request::new(Verb::Sink, iri)
+                    .with_arg("item", ArgRef::Inline(item.as_bytes().to_vec()))
+                    .with_arg("if_digest", ArgRef::Inline(digest.as_bytes().to_vec()));
+                if endpoint == "close" {
+                    request =
+                        request.with_arg("reason", ArgRef::Inline(action.as_bytes().to_vec()));
+                }
+                {
+                    let mut sent = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                    if *sent == Sent::GaveUp || Instant::now() >= until {
+                        return Err(Unwritten::NotSent(gonk.silent()));
+                    }
+                    *sent = Sent::Yes;
+                }
+                connection
+                    .issue_streamed(request, &Capability::root(), &Default::default(), None)
+                    .map(drop)
+                    .map_err(|e| gonk.state_unwritten(&e, &ledger))
+            };
+            let _ = tell.send(perform());
+        });
+        match told.recv_timeout(left(until)) {
+            Ok(answer) => answer,
+            Err(_) => {
+                let mut sent = sent.lock().unwrap_or_else(PoisonError::into_inner);
+                if *sent == Sent::Yes {
+                    Err(Unwritten::Unknown(GonkError::new("The state change was sent and may have been written. Load the issue again before trying again.")))
+                } else {
+                    *sent = Sent::GaveUp;
+                    Err(Unwritten::NotSent(self.silent()))
+                }
+            }
+        }
     }
 }
 

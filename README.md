@@ -2,8 +2,9 @@
 
 Shows [gonk](https://github.com/ikigai-rs/ikigai-gonk) ledgers in the Issues panel of
 [T3 Code](https://github.com/pingdotgg/t3code), with no change to T3 and none to gonk. It reads, and
-the only thing it writes is a comment, in a ledger whose grant allows it; see
-[Allow comments](#allow-comments). Every other change is made on gonk's own page.
+it can write comments and close or reopen items where the grant allows it; see
+[Allow comments](#allow-comments) and [Allow closing and reopening](#allow-closing-and-reopening).
+Other changes are made on gonk's own page.
 
 ## If T3 says "Linear rejected the API key"
 
@@ -37,7 +38,7 @@ change refused. Nobody has run it with `v0.1.18` yet. These have not been tried 
 - the order of comments past the newest 50
 - starting a thread from an item
 - using T3 with the keyboard alone
-- writing a comment from T3, which this version adds: it is tested against the real gonk, and not
+- writing a comment or changing an item state from T3: these are tested against real gonk, but not
   yet in T3's panel
 
 ## How it works
@@ -222,7 +223,37 @@ sent, T3 says that nothing was written. If the connection is lost, or gonk does 
 after the comment was sent, nobody knows whether gonk wrote it: T3 says that it may have been
 written. Load the issue again to see before you write it a second time.
 
-To stop comments, run `client add` again with `--force` and without the two scopes.
+To stop comments, run `client add` again with `--force` and without the comment scope. Keep the
+graph scope if closing and reopening are still allowed.
+
+## Allow closing and reopening
+
+Closing and reopening are off until the grant allows them. On gonk's machine, give a certificate
+read access and these two scopes for each ledger whose items T3 may close or reopen:
+
+```sh
+ikigai-gonk client add t3-adapter --ledger my-app=read \
+  --scope urn:cap:ledger:close:my-app \
+  --scope urn:cap:store:write:graph:urn:iki:ledger:graph:my-app
+```
+
+To keep comments as well, include the comment scope from [Allow comments](#allow-comments). An
+existing grant needs `--force`: name every ledger and every scope to keep. Reopening needs no scope
+beyond these two. This grant cannot file, edit or claim, but closing an item releases its claim,
+including another person's claim; the adapter never sends a release and refuses a close when its
+latest read shows somebody else's claim or the item awaiting its dispatcher.
+
+A close or reopen is recorded under this program's certificate, not the person at T3. The digest
+guard checks for changes since this program's read immediately before the write; it cannot check
+what the person saw on the screen earlier.
+
+If another person claims the item in the short moment between that read and the close, the close
+can still succeed and end that claim. gonk records a comment naming whose claim ended, and the item
+can be reopened.
+
+Choose Done, Duplicate or Closed without work to close, and Open to reopen. Claiming or releasing,
+and changing a closed item's reason, are done on gonk's page; reopen an item before closing it for
+another reason. A write is sent once. If its answer is lost, load the issue again before trying.
 
 ## What T3 shows
 
@@ -352,8 +383,8 @@ A new T3 release may change its queries, or stop reading `T3CODE_LINEAR_API_URL`
 
 ## What does not work
 
-- The only change T3 can make is a comment, and only where the grant allows it. Every other change
-  is refused, and is made on gonk's own page.
+- T3 can comment and close or reopen items only where the grant allows it. Claiming, releasing,
+  filing and editing are done on gonk's own page.
 - A comment from T3 carries this program's name in gonk, not the person's. See
   [Allow comments](#allow-comments).
 - An item's closing date, its history, reactions and attachments are empty, because gonk has none
@@ -406,12 +437,10 @@ nothing is closed after 10 seconds.
 It answers only the 12 operations T3 `v0.1.17` and `v0.1.18` send, by their names. It makes at most three reads of
 gonk for one request, waits 15 seconds for them together, and sends an answer of at most 4 MiB.
 
-Every change T3 asks for but a comment is refused, and reaches gonk not at all: through T3 a ledger
-takes comments, and the rest is done on gonk's own page. gonk would refuse those changes too,
-because the certificate is enrolled to read and, at most, to comment. A comment is written only to an
-issue of a ledger T3 is shown, one at most for each request, and gonk refuses it unless the grant
-allows comments there. This program never uses gonk's own socket, which carries the owner's whole
-authority.
+Changes other than comments and supported state updates are refused without reaching gonk. An
+update containing another field is refused whole. A comment or state write is sent only to an item
+of a ledger T3 is shown, at most one write per request, and gonk refuses it unless the grant allows
+it. This program never uses gonk's own socket, which carries the owner's whole authority.
 
 It accepts only the gonk whose certificate is in the folder. If gonk gets a new certificate, copy its
 `server.crt` there again.
@@ -431,12 +460,10 @@ misbehaves:
 The key itself is not stored. `t3-adapter/key.json` in the config home, readable by you alone,
 holds its SHA-256 and its expiry.
 
-**What the key allows.** The key in T3 lets whoever presents it, on this machine, read what the
-grant reads and, where the grant allows comments, write comments as this program. Everything else
-about it is as before: it is accepted only on `127.0.0.1`, from something that is not a browser, for
-90 days, and a new one replaces it at once. Someone who copies it can, from this machine and while
-`serve` runs, read those ledgers and write comments in them under this program's name. They cannot
-claim, close, file or edit, and cannot use it from another machine. If it may have been copied, run
+**What the key allows.** The key lets its presenter on this machine read what the grant reads,
+comment where allowed, and close or reopen where allowed, as this program's certificate. It is
+accepted only on `127.0.0.1`, from something that is not a browser, for 90 days, and a new key
+replaces it at once. A copied key can be used while `serve` runs; if it may have been copied, run
 `ikigai-t3-adapter key new`.
 
 ## Accessibility

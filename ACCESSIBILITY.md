@@ -51,7 +51,21 @@ What T3 Code receives, and shows as the detail of a failure, one sentence each:
 | A query with too many brackets | The query has 401 opening brackets, and this adapter reads at most 128. | `tests/program.rs`, in part |
 | A query whose values nest too deep, or are too many or too long | The query comes to more than 2000 values once its variables are written out. | `tests/program.rs`, exact |
 | A query the schema does not have | This adapter, for T3 Code v0.1.17 and v0.1.18, cannot answer this query: and the GraphQL library's own sentence, which names the field, such as Unknown field "favoriteColor" on type "User". | `tests/operations.rs`, exact for one; in part for a filter |
-| A change to a ledger other than a comment | Through T3, a gonk ledger takes comments and no other change. Make this change on gonk's own page. | `tests/operations.rs`, exact |
+| An unsupported change | Through T3, a gonk ledger takes comments and supported state changes only. Make this change on gonk's own page. | `tests/operations.rs`, exact |
+| Claimed, or Open on a claimed item | Claim or release this item on gonk's page, so nothing was written. | `refuses_states_that_cannot_be_changed_without_writing`, exact |
+| A close of somebody else's claim | This item is claimed by sam, so nothing was written. Release the claim on gonk's page first. | `refuses_states_that_cannot_be_changed_without_writing`, exact |
+| A close of an item awaiting its dispatcher | This item awaits its dispatcher, so nothing was written. Close it on gonk's page. | `refuses_states_that_cannot_be_changed_without_writing`, exact |
+| A closed item moved to another closed state | Reopen the item first, so nothing was written. | `refuses_states_that_cannot_be_changed_without_writing`, exact |
+| A state change whose item was not found | The issue `MYAPP-99` was not found in the ledgers T3 is shown, so nothing was written. | `state_change_missing_or_unreadable_item_is_not_sent`, exact |
+| A state change not sent | The reason, then: The state change was not sent, so nothing was written. | `state_change_missing_or_unreadable_item_is_not_sent`, exact |
+| A close grant missing | This program does not have the right to close or reopen items in `my-app`, so nothing was written; see Allow closing and reopening in the README. | `state_write_outcomes_never_retry` and `t3_comments_with_the_comment_grant_and_can_do_nothing_else`, exact |
+| A digest that no longer matches | The item changed, so nothing was written; load the issue again. | `state_write_outcomes_never_retry`, exact |
+| A close condition that does not hold | The item's close condition did not hold, so nothing was written; check it on gonk's page. | `state_write_outcomes_never_retry`, exact |
+| Another state write refusal | gonk refused the state change, so nothing was written. Check the adapter's log for its reason. | `state_write_outcomes_never_retry`, exact |
+| A state write sent without an answer | The state change was sent and may have been written. Load the issue again before trying again. | `state_write_outcomes_never_retry`, exact |
+| A state write whose request timed out after starting | The state change may have been written. Load the issue again before trying again. | `a_state_write_that_times_out_may_have_been_written`, exact |
+| A second write in one request | One request writes at most once, so nothing more was written. | `one_request_makes_at_most_one_state_write`, exact |
+| A state write waiting too long for a place | gonk had no place for the state change in time. Try again in a moment. The state change was not sent, so nothing was written. | `a_state_write_waiting_for_a_place_is_not_sent`, with the suffix tested by `state_change_missing_or_unreadable_item_is_not_sent` |
 | An empty comment | A comment cannot be empty or only spaces, so nothing was written. Write some text first. | `tests/operations.rs`, exact |
 | A comment with no issue | A comment needs the `issueId` of its issue, so nothing was written. | `tests/operations.rs`, exact |
 | A comment on an issue T3 is not shown, or on a comment's id | The issue `MYAPP-99` was not found in the ledgers T3 is shown, so nothing was written. | `tests/operations.rs`, exact |
@@ -105,6 +119,7 @@ What the terminal shows, all of it on standard error except the key, `--help` an
 | The start and `check`, with no codes file | There is no codes file /home/robin/.config/ikigai/t3-adapter/codes.toml, so every ledger gets a new code. If T3 has shown your ledgers before, stop this program and bring the file back first. | `tests/program.rs`, exact |
 | The start without gonk | A sentence about gonk from the table above, gonk's own words after "gonk said:" if it gave any, and: T3's next query tries again. | `tests/program.rs`, in part |
 | A read gonk refused, while it runs | T3's `T3Issues` could not read the ledger `my-app`, because gonk said: and gonk's own words, or "the list of ledgers" for that read | `tests/program.rs`, exact |
+| A state change gonk refused, while it runs | T3's `T3IssueUpdate` could not change the state in the ledger `my-app`, because gonk said: and gonk's own words | `a_state_refusal_is_logged_without_control_characters`, in part |
 | A comment that was not written, while it runs | T3's `T3CommentCreate` could not comment in the ledger `my-app`, because gonk said: and gonk's own words, never the comment's text | `tests/program.rs`, in part |
 | `check`: whether comments are allowed | Whether gonk lets T3 comment in each of these ledgers cannot be told without writing a comment, which `check` never does. On gonk's machine, `ikigai-gonk client list` shows this certificate's grant. | `tests/program.rs`, exact |
 | A ledger whose name makes no code | `2026` is not shown: its name makes no code, because a code starts with a letter. Give it one with `ikigai-t3-adapter code set 2026 <CODE>`. | `src/codes.rs` and `tests/program.rs`, exact |
@@ -124,7 +139,7 @@ What the terminal shows, all of it on standard error except the key, `--help` an
 | Certificates that do not fit together | The certificate in one folder cannot be used with gonk's in another file, and the reason | `tests/quic.rs`, exact except the reason |
 | A new key, and what to do with it | This is the only time the key is shown. Paste it into T3's Linear key field. | `tests/program.rs`, in part |
 | A setting that is refused | `t3-adapter.bind` is not a setting of this program, which reads t3-adapter.port, t3-adapter.viewer, t3-adapter.gonk, t3-adapter.cert-dir, t3-adapter.server-cert and t3-adapter.gonk-page. | `tests/program.rs` and `src/config.rs`, in part |
-| A command that is not known, with the usage text | `start` is not a command. | `tests/program.rs`, exact |
+| A command that is not known, with the usage text | `start` is not a command. Shows gonk ledgers in T3 Code's Issues panel, with comments and guarded state changes. | `tests/program.rs`, exact |
 | A port that could not be opened | 127.0.0.1:1071 could not be opened, and the system's reason | `tests/program.rs`, in part |
 | A setting written another way | `[t3-adapter]` is not written as this program reads its settings. Write each on a line of its own, such as `t3-adapter.port = 1071`. | `src/config.rs`, exact |
 | A connection that could not be accepted | A connection could not be accepted, the system's reason, and: This is said once, until a minute passes without it. | `tests/program.rs`, exact except the reason |
@@ -245,6 +260,8 @@ read.
   refused for a grant to read with the README section that allows it, and sent with no answer, which
   may have been written. The refusal of every other change says that comments work. `check` says it
   cannot tell whether comments are allowed. The 413 sentence says a comment must fit in it.
+- 2026-12-29, second round: sentences for close and reopen, their claim and dispatcher guards,
+  grant and digest refusals, and writes whose outcome is unknown.
 - 2026-12-28, second round: `scripts/t3-check` looks for the read of the setting outside comments and
   says when it does not find the one it knows; T3's lines lose their control characters. The line for
   an operation in a new form says it is refused if it is not valid.

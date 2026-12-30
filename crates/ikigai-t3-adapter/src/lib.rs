@@ -1,12 +1,12 @@
-//! Answers T3 Code's Linear queries from gonk's ledgers on this machine, and writes nothing but a
-//! comment.
+//! Answers T3 Code's Linear queries from gonk's ledgers on this machine and writes comments and
+//! guarded state changes.
 //!
 //! T3's server sends Linear GraphQL to a [`door`] on 127.0.0.1. The door refuses everything that
 //! is not T3 (another host name, a web page, a missing key), [`document`] bounds what is left,
 //! [`operations`] refuses what T3 does not send, and [`schema`] answers the rest from a
 //! [`gonk::Gonk`]: the [`ledgers`] this program's certificate may read, each under its short code
-//! from [`codes`], and their [`items`], all read over [`quic`]. The one write is a comment, which
-//! gonk takes only where the certificate's grant allows it. [`reads`] bounds what
+//! from [`codes`], and their [`items`], all read over [`quic`]. gonk takes comments and state
+//! changes only where the certificate's grant allows them. [`reads`] bounds what
 //! one request may cost, [`filter`] turns T3's filter into
 //! what gonk can be asked for, and [`cursor`] is how T3 asks for the next page.
 #![forbid(unsafe_code)]

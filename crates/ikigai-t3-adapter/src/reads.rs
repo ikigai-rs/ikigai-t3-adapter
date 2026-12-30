@@ -18,7 +18,7 @@ use async_graphql::{ServerError, ServerResult, Value};
 use tokio::sync::{OnceCell, Semaphore};
 use tokio::time::Instant;
 
-use crate::gonk::{may_have_been_written, Gonk, GonkError, Team, Unwritten};
+use crate::gonk::{may_have_been_written, Gonk, GonkError, State, Team, Unwritten};
 use crate::items::{Ask, Item, Page, Sort};
 use crate::quic::MAX_ANSWER;
 use crate::text::{brief, cut, log};
@@ -285,6 +285,76 @@ impl Asked {
         answer
     }
 
+    pub async fn set_state(
+        &self,
+        reads: &Reads,
+        ledger: &str,
+        item: &str,
+        state: State,
+        viewer: &str,
+    ) -> Result<(), Unwritten> {
+        if self.commented.swap(true, Ordering::SeqCst) {
+            return Err(Unwritten::Refused(GonkError::new(
+                "One request writes at most once, so nothing more was written.",
+            )));
+        }
+        if self.reads.fetch_add(1, Ordering::Relaxed) >= MAX_READS_PER_REQUEST {
+            return Err(Unwritten::NotSent(GonkError::new(format!(
+                "This query needs more than {MAX_READS_PER_REQUEST} reads of gonk, the most this adapter makes for one."
+            ))));
+        }
+        let begun = Arc::new(Mutex::new(Begun::Waiting));
+        let writing = {
+            let begun = Arc::clone(&begun);
+            let (ledger, item, viewer) = (ledger.to_owned(), item.to_owned(), viewer.to_owned());
+            async move {
+                let place = Arc::clone(&reads.places).acquire_owned().await;
+                let gonk = Arc::clone(&reads.gonk);
+                tokio::task::spawn_blocking(move || {
+                    let _place = place;
+                    {
+                        let mut begun = begun.lock().unwrap_or_else(PoisonError::into_inner);
+                        if *begun == Begun::GaveUp {
+                            return Err(Unwritten::NotSent(GonkError::new(
+                                "The adapter stopped waiting for a place to change the state.",
+                            )));
+                        }
+                        *begun = Begun::Started;
+                    }
+                    gonk.set_state(&ledger, &item, state, &viewer)
+                })
+                .await
+            }
+        };
+        let answer = match tokio::time::timeout_at(self.began + reads.patience, writing).await {
+            Ok(Ok(answer)) => answer,
+            Ok(Err(_)) => Err(Unwritten::Unknown(GonkError::new(
+                "The state change may have been written. Load the issue again before trying again.",
+            ))),
+            Err(_) => {
+                let mut begun = begun.lock().unwrap_or_else(PoisonError::into_inner);
+                if *begun == Begun::Started {
+                    Err(Unwritten::Unknown(GonkError::new("The state change may have been written. Load the issue again before trying again.")))
+                } else {
+                    *begun = Begun::GaveUp;
+                    Err(Unwritten::NotSent(GonkError::new(
+                        "gonk had no place for the state change in time. Try again in a moment.",
+                    )))
+                }
+            }
+        };
+        if let Err(why) = &answer {
+            if let Some(words) = &why.error().gonk {
+                log(&format!(
+                    "{} could not change the state in the ledger `{ledger}`, because gonk said: {}",
+                    operation(self.operation.as_deref()),
+                    cut(words, LOGGED)
+                ));
+            }
+        }
+        answer
+    }
+
     /// The only way to gonk: counted, timed, and on a thread that may block. `ledger` is the one
     /// read, and `None` the list of ledgers.
     ///
@@ -477,5 +547,58 @@ impl Extension for Charge {
             asked.charge(text.len()).map_err(failed)?;
         }
         Ok(value)
+    }
+}
+
+#[cfg(test)]
+mod state_tests {
+    use super::*;
+    use crate::gonk::{Comments, GonkState, Items};
+
+    struct Never;
+    impl Items for Never {
+        fn page(&self, _: &Ask) -> Result<Page, GonkError> {
+            unreachable!()
+        }
+        fn item(&self, _: &str, _: &str) -> Result<Option<Item>, GonkError> {
+            unreachable!()
+        }
+    }
+    impl Comments for Never {
+        fn comment(&self, _: &str, _: &str, _: &str) -> Result<(), Unwritten> {
+            unreachable!()
+        }
+    }
+    impl GonkState for Never {
+        fn set_state(&self, _: &str, _: &str, _: State, _: &str) -> Result<(), Unwritten> {
+            panic!("a timed-out write must not start")
+        }
+    }
+    impl Gonk for Never {
+        fn teams(&self) -> Result<Vec<Team>, GonkError> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn a_state_write_waiting_for_a_place_is_not_sent() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let reads = Reads::new(Arc::new(Never), Duration::from_millis(20));
+            let _all = Arc::clone(&reads.places)
+                .acquire_many_owned(MAX_READS as u32)
+                .await
+                .unwrap();
+            let asked = Asked::now(Some("T3IssueUpdate".to_string()));
+            let answer = asked
+                .set_state(&reads, "my-app", "item", State::Done, "robin")
+                .await;
+            assert_eq!(
+                answer,
+                Err(Unwritten::NotSent(GonkError::new(
+                    "gonk had no place for the state change in time. Try again in a moment."
+                )))
+            );
+        });
     }
 }

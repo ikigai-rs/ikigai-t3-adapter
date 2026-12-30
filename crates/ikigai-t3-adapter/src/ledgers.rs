@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::sync::{Mutex, PoisonError};
 
 use crate::codes::{CodeFile, LeftOut, Plan};
-use crate::gonk::{Comments, Gonk, GonkError, Inventory, Items, Team, Unwritten};
+use crate::gonk::{Comments, Gonk, GonkError, GonkState, Inventory, Items, State, Team, Unwritten};
 use crate::items::{Ask, Item, Page};
 use crate::text::log;
 
@@ -74,7 +74,7 @@ fn no_collision(plan: &Plan) -> Result<(), String> {
     }
 }
 
-impl<I: Inventory + Items + Comments> Gonk for Ledgers<I> {
+impl<I: Inventory + Items + Comments + GonkState> Gonk for Ledgers<I> {
     fn teams(&self) -> Result<Vec<Team>, GonkError> {
         let names = self.names()?;
         let plan = self
@@ -88,6 +88,18 @@ impl<I: Inventory + Items + Comments> Gonk for Ledgers<I> {
         }
         let team = |(ledger, code)| Team { ledger, code };
         Ok(plan.shown.into_iter().map(team).collect())
+    }
+}
+
+impl<I: GonkState> GonkState for Ledgers<I> {
+    fn set_state(
+        &self,
+        ledger: &str,
+        item: &str,
+        state: State,
+        viewer: &str,
+    ) -> Result<(), Unwritten> {
+        self.gonk.set_state(ledger, item, state, viewer)
     }
 }
 
@@ -113,6 +125,12 @@ mod tests {
 
     /// A gonk that lists what the test says, or fails.
     struct Fake(Mutex<Result<Vec<String>, GonkError>>);
+
+    impl GonkState for Fake {
+        fn set_state(&self, _: &str, _: &str, _: State, _: &str) -> Result<(), Unwritten> {
+            unreachable!()
+        }
+    }
 
     impl Inventory for Fake {
         fn names(&self) -> Result<Vec<String>, GonkError> {

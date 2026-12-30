@@ -3,6 +3,14 @@
 Every change a person running this program would notice goes here, newest first, under the release
 that carries it.
 
+## Unreleased
+
+- With a grant explicitly allowing it, T3 can close an item as done, duplicate or without work,
+  and reopen it. The adapter checks the current claim and dispatcher hand-back, sends the item
+  digest as a write guard, and reports an uncertain outcome if the answer is lost. Claims can still
+  arrive in the short gap after that read; gonk records whose claim ended. Existing read and
+  comment-only grants cannot close or reopen. See "Allow closing and reopening" in the README.
+
 ## 0.1.0 (2026-12-29)
 
 The first release. The entries are newest first, so an early one may describe what a later one

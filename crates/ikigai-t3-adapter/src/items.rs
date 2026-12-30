@@ -61,6 +61,10 @@ pub struct Item {
     pub body: String,
     pub status: Status,
     pub closed_reason: Option<String>,
+    #[serde(default)]
+    pub digest: Option<String>,
+    #[serde(default)]
+    pub awaiting: Option<String>,
     pub labels: Vec<String>,
     pub author: Option<String>,
     pub claim: Option<Claim>,
@@ -82,6 +86,8 @@ impl Item {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Claim {
     pub holder: String,
+    #[serde(default)]
+    pub principal: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]

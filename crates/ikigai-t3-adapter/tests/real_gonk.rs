@@ -390,8 +390,285 @@ fn t3_comments_with_the_comment_grant_and_can_do_nothing_else() {
     let reply = adapter.call().graphql("T3IssueUpdate", update).send();
     assert_eq!(
         reply.refusal(),
-        "Through T3, a gonk ledger takes comments and no other change. Make this change on \
-         gonk's own page."
+        "This program does not have the right to close or reopen items in `my-app`, so nothing was written; see Allow closing and reopening in the README."
     );
     assert_eq!(as_adapter().items("my-app"), after);
+}
+
+#[test]
+#[ignore = "needs the released ikigai-gonk; run with `cargo test --test real_gonk -- --ignored`"]
+fn close_with_an_old_digest_releases_a_new_claim() {
+    let mut gonk = Gonk::scratch();
+    let owner_folder = gonk.add("writer", &["my-app=write"]);
+    let adapter_folder = gonk.add_with(
+        "closer",
+        &["my-app=read"],
+        &[
+            "urn:cap:ledger:close:my-app",
+            "urn:cap:store:write:graph:urn:iki:ledger:graph:my-app",
+        ],
+    );
+    let close_only_folder = gonk.add_with(
+        "close-only",
+        &["my-app=read"],
+        &["urn:cap:ledger:close:my-app"],
+    );
+    let graph_only_folder = gonk.add_with(
+        "graph-only",
+        &["my-app=read"],
+        &["urn:cap:store:write:graph:urn:iki:ledger:graph:my-app"],
+    );
+    gonk.start();
+    let writer = Client::with(&owner_folder, gonk.address);
+    let closer = Client::with(&adapter_folder, gonk.address);
+    writer.file("my-app", "A race").unwrap();
+    let read = || -> Value {
+        let result = closer
+            .issue(
+                Verb::Source,
+                "urn:iki:ledger:my-app:item:1",
+                &[("as", "application/json")],
+            )
+            .unwrap();
+        serde_json::from_slice(&result.bytes).unwrap()
+    };
+    let before = read();
+    let digest = before["item"]["digest"].as_str().unwrap();
+    assert!(before["item"]["claim"].is_null());
+    for folder in [&close_only_folder, &graph_only_folder] {
+        let limited = Client::with(folder, gonk.address);
+        let answer = limited.issue(
+            Verb::Sink,
+            "urn:iki:ledger:my-app:close",
+            &[("item", "1"), ("reason", "done"), ("if_digest", digest)],
+        );
+        assert!(
+            matches!(answer, Err(Error::Denied(_))),
+            "{folder:?}: {answer:?}"
+        );
+    }
+    writer
+        .issue(
+            Verb::Sink,
+            "urn:iki:ledger:my-app:claim",
+            &[("item", "1"), ("content", "other")],
+        )
+        .unwrap();
+    // A ledger with a claim guard should make the close below fail.
+    let claimed = read();
+    assert_eq!(claimed["item"]["claim"]["holder"], "other");
+    assert_eq!(claimed["item"]["digest"], digest);
+    closer
+        .issue(
+            Verb::Sink,
+            "urn:iki:ledger:my-app:close",
+            &[("item", "1"), ("reason", "done"), ("if_digest", digest)],
+        )
+        .unwrap();
+    let after = read();
+    assert_eq!(after["item"]["status"], "closed");
+    assert!(after["item"]["claim"].is_null());
+    assert!(
+        after["item"]["comments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|comment| comment["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("other"))),
+        "{after}"
+    );
+
+    // Neither scope on its own can reopen either.
+    let closed_digest = after["item"]["digest"].as_str().unwrap();
+    for folder in [&close_only_folder, &graph_only_folder] {
+        let limited = Client::with(folder, gonk.address);
+        let answer = limited.issue(
+            Verb::Sink,
+            "urn:iki:ledger:my-app:reopen",
+            &[("item", "1"), ("if_digest", closed_digest)],
+        );
+        assert!(
+            matches!(answer, Err(Error::Denied(_))),
+            "{folder:?}: {answer:?}"
+        );
+    }
+    // The same proposed grant can reopen, but cannot file, edit, or claim.
+    closer
+        .issue(
+            Verb::Sink,
+            "urn:iki:ledger:my-app:reopen",
+            &[
+                ("item", "1"),
+                ("if_digest", after["item"]["digest"].as_str().unwrap()),
+            ],
+        )
+        .unwrap();
+    assert_eq!(read()["item"]["status"], "open");
+    for (action, args) in [
+        ("append", vec![("content", "Another item")]),
+        ("item:1", vec![("content", "Changed")]),
+        ("claim", vec![("item", "1"), ("content", "other")]),
+    ] {
+        let iri = format!("urn:iki:ledger:my-app:{action}");
+        let answer = closer.issue(Verb::Sink, &iri, &args);
+        assert!(
+            matches!(answer, Err(Error::Denied(_))),
+            "{action}: {answer:?}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs the released ikigai-gonk; run with `cargo test --test real_gonk -- --ignored`"]
+fn t3_closes_and_reopens_with_the_close_grant() {
+    let mut gonk = Gonk::scratch();
+    let writer = gonk.add("writer", &["my-app=write"]);
+    let folder = gonk.add_with(
+        "t3-adapter",
+        &["my-app=read"],
+        &[
+            "urn:cap:ledger:close:my-app",
+            "urn:cap:store:write:graph:urn:iki:ledger:graph:my-app",
+        ],
+    );
+    gonk.start();
+    let writer = Client::with(&writer, gonk.address);
+    writer.file("my-app", "An item").unwrap();
+    let home = tempfile::tempdir().unwrap();
+    configure(home.path(), &gonk, &folder);
+    let adapter = Serving::configured(home.path(), gonk);
+    let client = Client::with(&folder, adapter.gonk.address);
+    let update = |state| {
+        adapter
+            .call()
+            .graphql(
+                "T3IssueUpdate",
+                json!({"id": "MYAPP-1", "input": {"stateId": state}}),
+            )
+            .send()
+    };
+    let read = || -> Value {
+        let result = client
+            .issue(
+                Verb::Source,
+                "urn:iki:ledger:my-app:item:1",
+                &[("as", "application/json")],
+            )
+            .unwrap();
+        serde_json::from_slice(&result.bytes).unwrap()
+    };
+    writer
+        .issue(
+            Verb::Sink,
+            "urn:iki:ledger:my-app:claim",
+            &[("item", "1"), ("content", "another worker")],
+        )
+        .unwrap();
+    let before = read();
+    assert_eq!(update("gonk-done").refusal(), "This item is claimed by another worker, so nothing was written. Release the claim on gonk's page first.");
+    assert_eq!(read()["item"], before["item"]);
+    writer
+        .issue(
+            Verb::Sink,
+            "urn:iki:ledger:my-app:comment",
+            &[
+                ("item", "1"),
+                ("content", "Handed back"),
+                ("handback", "true"),
+            ],
+        )
+        .unwrap();
+    writer
+        .issue(
+            Verb::Delete,
+            "urn:iki:ledger:my-app:claim",
+            &[("item", "1")],
+        )
+        .unwrap();
+    let handed_back = read();
+    assert_eq!(handed_back["item"]["awaiting"], "dispatcher");
+    assert_eq!(
+        update("gonk-done").refusal(),
+        "This item awaits its dispatcher, so nothing was written. Close it on gonk's page."
+    );
+    assert_eq!(read()["item"], handed_back["item"]);
+    writer
+        .issue(
+            Verb::Sink,
+            "urn:iki:ledger:my-app:close",
+            &[("item", "1"), ("reason", "done")],
+        )
+        .unwrap();
+    writer
+        .issue(Verb::Sink, "urn:iki:ledger:my-app:reopen", &[("item", "1")])
+        .unwrap();
+    for (state, reason) in [
+        ("gonk-done", "done"),
+        ("gonk-duplicate", "duplicate"),
+        ("gonk-dropped", "wontfix"),
+    ] {
+        let reply = update(state);
+        assert_eq!(
+            reply.body["data"]["issueUpdate"]["success"], true,
+            "{}",
+            reply.body
+        );
+        assert_eq!(read()["item"]["closed_reason"], reason);
+        let reply = update("gonk-open");
+        assert_eq!(
+            reply.body["data"]["issueUpdate"]["success"], true,
+            "{}",
+            reply.body
+        );
+        assert_eq!(read()["item"]["status"], "open");
+    }
+}
+
+#[test]
+#[ignore = "needs the released ikigai-gonk; run with `cargo test --test real_gonk -- --ignored`"]
+fn a_changed_item_refuses_a_close_with_the_old_digest() {
+    let mut gonk = Gonk::scratch();
+    let writer = gonk.add("writer", &["my-app=write"]);
+    let closer = gonk.add_with(
+        "closer",
+        &["my-app=read"],
+        &[
+            "urn:cap:ledger:close:my-app",
+            "urn:cap:store:write:graph:urn:iki:ledger:graph:my-app",
+        ],
+    );
+    gonk.start();
+    let writer = Client::with(&writer, gonk.address);
+    let closer = Client::with(&closer, gonk.address);
+    writer.file("my-app", "Before").unwrap();
+    let read = || -> Value {
+        let answer = closer
+            .issue(
+                Verb::Source,
+                "urn:iki:ledger:my-app:item:1",
+                &[("as", "application/json")],
+            )
+            .unwrap();
+        serde_json::from_slice(&answer.bytes).unwrap()
+    };
+    let before = read();
+    let digest = before["item"]["digest"].as_str().unwrap();
+    writer
+        .issue(
+            Verb::Sink,
+            "urn:iki:ledger:my-app:item:1",
+            &[("content", "After")],
+        )
+        .unwrap();
+    assert_ne!(read()["item"]["digest"], digest);
+    let answer = closer.issue(
+        Verb::Sink,
+        "urn:iki:ledger:my-app:close",
+        &[("item", "1"), ("reason", "done"), ("if_digest", digest)],
+    );
+    assert!(matches!(answer, Err(Error::Conflict(_))), "{answer:?}");
+    let after = read();
+    assert_eq!(after["item"]["status"], "open");
+    assert_eq!(after["item"]["title"], "After");
 }

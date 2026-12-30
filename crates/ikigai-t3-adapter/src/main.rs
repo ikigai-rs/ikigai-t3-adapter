@@ -19,7 +19,7 @@ use ikigai_t3_adapter::{config, schema, SUPPORTED_T3};
 use jiff::Timestamp;
 
 const USAGE: &str = "\
-Shows gonk ledgers in T3 Code's Issues panel, where the only change is a comment.
+Shows gonk ledgers in T3 Code's Issues panel, with comments and guarded state changes.
 
 Usage:
   ikigai-t3-adapter serve      Answer T3 on 127.0.0.1 until stopped.
