@@ -1,5 +1,4 @@
-//! What the labels of a large ledger cost to read. gonk has no list of labels, so the adapter reads
-//! the items that changed last and collects theirs. This measures it; it checks no limit.
+//! What a distinct label query over a large ledger costs. This measures it without setting a limit on time.
 //!
 //! ```sh
 //! cargo test --release --test cost -- --ignored --nocapture

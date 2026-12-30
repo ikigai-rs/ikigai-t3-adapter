@@ -795,15 +795,15 @@ fn labels_t3_may_not_see_are_logged_once() {
             "claim": null, "created": time, "modified": time, "comments": [],
         })
     };
-    let list = json!({
-        "schema": 1, "ledger": "my-app", "total": 501, "offset": 0, "unreadable": [],
-        "items": (1..=500).map(item).collect::<Vec<_>>(),
-    });
+    let bindings: Vec<_> = (0..251)
+        .map(|n| json!({"label": {"type": "literal", "value": format!("l{n:03}")}}))
+        .collect();
+    let list = json!({"head": {"vars": ["label"]}, "results": {"bindings": bindings}});
     let ledgers = json!({ "schema": 1, "ledgers": [{ "name": "my-app" }] });
     let one = json!({ "schema": 1, "ledger": "my-app", "item": item(1) });
     let answers = Answer::Each(vec![
         ("urn:iki:ledger:ledgers", ledgers.to_string()),
-        ("urn:iki:ledger:my-app:items", list.to_string()),
+        ("urn:iki:store:graph-select", list.to_string()),
         ("urn:iki:ledger:my-app:item:1", one.to_string()),
     ]);
     let serving = Serving::over(home.path(), GonkDoor::open(answers));
@@ -817,10 +817,7 @@ fn labels_t3_may_not_see_are_logged_once() {
         let said = serving.later.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(said, line);
     };
-    said(
-        "T3 is offered the labels of the 500 items of `my-app` that changed last, because the \
-         ledger has more items than that.",
-    );
+    said("T3 reads at most 250 labels of `my-app`, which has more.");
     // T3 asks for the labels twice in this query, once with no limit.
     for _ in 0..2 {
         let issue = json!({ "id": "MYAPP-1", "comments": 50 });

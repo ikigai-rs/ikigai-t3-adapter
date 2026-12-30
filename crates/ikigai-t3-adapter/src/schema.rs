@@ -20,7 +20,7 @@ use crate::filter::{self, Wanted};
 use crate::gonk::{Gonk, GonkError, State, Team as GonkTeam, NOT_SENT};
 use crate::items::{Item, Sort, Status, MAX_NUMBER};
 use crate::reads::ONE_COMMENT;
-use crate::reads::{About, Asked, Charge, Reads, FIELD, PATIENCE};
+use crate::reads::{About, Asked, Charge, Reads, FIELD, MAX_PAGE, PATIENCE};
 use crate::text::brief;
 
 /// Answers a mutation this adapter does not support.
@@ -38,9 +38,6 @@ const NO_ISSUE: &str = "A comment needs the `issueId` of its issue, so nothing w
 /// Answers a page that cannot be found again.
 const NO_CURSOR: &str = "This list cannot be continued: the cursor is not one this adapter gave \
                          for it. Load the list again.";
-
-/// The most entries one page lists, which is also the most T3 asks for.
-const MAX_PAGE: usize = 250;
 
 /// Every label's color. A gonk label has none, and T3 needs one.
 const COLOR: &str = "#6b7280";
@@ -542,9 +539,7 @@ impl Team {
         let asked = ctx.data::<Asked>()?;
         let labels = asked.labels(ctx.data::<Reads>()?, &self.0.ledger).await;
         let labels = labels.map_err(said)?;
-        let mut listed = IssueLabelConnection::of(asked, &labels.names, first)?;
-        listed.page_info.has_next_page |= labels.cut_short;
-        Ok(listed)
+        IssueLabelConnection::of(asked, &labels, first)
     }
 
     /// The viewer, and nobody else: the only person this program claims an item for.

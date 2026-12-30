@@ -104,6 +104,10 @@ impl<I: GonkState> GonkState for Ledgers<I> {
 }
 
 impl<I: Inventory + Items> Items for Ledgers<I> {
+    fn labels(&self, ledger: &str, limit: usize) -> Result<Vec<String>, GonkError> {
+        self.gonk.labels(ledger, limit)
+    }
+
     fn page(&self, ask: &Ask) -> Result<Page, GonkError> {
         self.gonk.page(ask)
     }
@@ -139,6 +143,10 @@ mod tests {
     }
 
     impl Items for Fake {
+        fn labels(&self, _: &str, _: usize) -> Result<Vec<String>, GonkError> {
+            unreachable!("these tests list ledgers only")
+        }
+
         fn page(&self, _: &Ask) -> Result<Page, GonkError> {
             unreachable!("these tests list ledgers only")
         }

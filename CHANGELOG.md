@@ -8,7 +8,8 @@ that carries it.
 - Open, unclaimed deferred items appear as Deferred in T3's open list. Defer and resume them in
   gonk; choosing Deferred or choosing Open on an unclaimed deferred item in T3 writes nothing.
   Claimed and closed states take precedence.
-
+- The label picker now finds labels even if only older issues use them. It covers open and
+  closed issues across the ledger and tells T3 when there are more than 250 distinct labels.
 - With a grant explicitly allowing it, T3 can claim an item for `t3-adapter.viewer`, from the
   assignee menu or the state Claimed, and release it, by choosing nobody or the state Open.
   The menu offers only the viewer. Somebody else's claim, even under the viewer's name from another
