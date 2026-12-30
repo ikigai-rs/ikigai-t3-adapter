@@ -58,7 +58,8 @@ pub struct GonkDoor {
     pub address: SocketAddr,
     pub answer: Arc<Mutex<Answer>>,
     pub write: Arc<Mutex<Write>>,
-    /// Every write, in order: its name, then its arguments as `name=value`, sorted.
+    /// Every write, in order: its name, after `delete ` for a Delete, then its arguments as
+    /// `name=value`, sorted.
     pub writes: Arc<Mutex<Vec<Vec<String>>>>,
     pub asked: Arc<AtomicUsize>,
     /// The last read: its name, then its arguments as `name=value` in order.
@@ -257,7 +258,7 @@ impl Endpoint for Everything {
     }
 
     async fn invoke_body(&self, call: &Invocation<'_>) -> Result<Representation<Body>, Error> {
-        if call.request.verb == Verb::Sink {
+        if matches!(call.request.verb, Verb::Sink | Verb::Delete) {
             return self.sink(call).await;
         }
         self.asked.fetch_add(1, Ordering::SeqCst);
@@ -330,7 +331,14 @@ impl Everything {
             .map(|arg| format!("{arg}={}", call.inline_str(arg).unwrap()))
             .collect();
         said.sort();
-        said.insert(0, call.request.target.as_str().to_string());
+        let target = call.request.target.as_str();
+        said.insert(
+            0,
+            match call.request.verb {
+                Verb::Delete => format!("delete {target}"),
+                _ => target.to_string(),
+            },
+        );
         self.writes.lock().unwrap().push(said);
         let write = self.write.lock().unwrap().clone();
         match write {

@@ -818,3 +818,160 @@ fn reopen_sends_only_item_and_the_read_digest() {
         ]]
     );
 }
+
+fn claimed_item(holder: &str, principal: Option<&str>) -> Value {
+    let mut whole = guarded_item();
+    whole["item"]["claim"] = json!({ "holder": holder, "principal": principal });
+    whole
+}
+
+#[test]
+fn a_claim_sends_the_item_the_viewer_and_the_lease_and_nothing_else() {
+    let scene = scene(Answer::Text(guarded_item().to_string()));
+    let gonk = scene.gonk.clone().with_lease("90000s");
+    let id = "urn:iki:ledger:my-app:item:01test12";
+    assert_eq!(
+        gonk.set_state("my-app", id, State::Claimed, "robin"),
+        Ok(())
+    );
+    assert_eq!(
+        written(&scene.door),
+        vec![vec![
+            "urn:iki:ledger:my-app:claim".to_string(),
+            "content=robin".to_string(),
+            format!("item={id}"),
+            "lease=90000s".to_string(),
+        ]]
+    );
+    // Seven days unless set.
+    assert_eq!(
+        scene.gonk.set_state("my-app", id, State::Claimed, "robin"),
+        Ok(())
+    );
+    assert!(written(&scene.door)[1].contains(&"lease=604800s".to_string()));
+}
+
+#[test]
+fn a_release_is_a_delete_from_the_principal_that_was_read() {
+    let scene = scene(Answer::NotFound);
+    let elsewhere = tempfile::tempdir().unwrap();
+    let ours = scene
+        .door
+        .enroll(elsewhere.path())
+        .load()
+        .unwrap()
+        .principal();
+    let other = format!("urn:iki:host:gonk:client:{}", "f".repeat(64));
+    let id = "urn:iki:ledger:my-app:item:01test12";
+    // Another certificate's claim, even under the viewer's name, is never released.
+    scene.door.says(Answer::Text(
+        claimed_item("robin", Some(&other)).to_string(),
+    ));
+    let refused = scene
+        .gonk
+        .set_state("my-app", id, State::Unassigned, "robin");
+    assert!(matches!(refused, Err(Unwritten::Refused(_))), "{refused:?}");
+    assert!(written(&scene.door).is_empty());
+    scene
+        .door
+        .says(Answer::Text(claimed_item("robin", Some(&ours)).to_string()));
+    assert_eq!(
+        scene
+            .gonk
+            .set_state("my-app", id, State::Unassigned, "robin"),
+        Ok(())
+    );
+    assert_eq!(
+        written(&scene.door),
+        vec![vec![
+            "delete urn:iki:ledger:my-app:claim".to_string(),
+            format!("from={ours}"),
+            format!("item={id}"),
+        ]]
+    );
+}
+
+#[test]
+fn a_release_raced_by_a_new_holder_does_not_drop_the_new_claim() {
+    let scene = scene(Answer::Text(claimed_item("robin", None).to_string()));
+    let id = "urn:iki:ledger:my-app:item:01test12";
+    // gonk's own words when `from` no longer holds the claim (ikigai-ledger 0.28.5).
+    *scene.door.write.lock().unwrap() = Write::Refuses(|| {
+        Error::Conflict(
+            "my-app#12 is held by sam, not robin: a release with `from` is a compare-and-set"
+                .into(),
+        )
+    });
+    let raced = scene.gonk.set_state("my-app", id, State::Open, "robin");
+    let Err(Unwritten::Refused(why)) = raced else {
+        panic!("{raced:?}")
+    };
+    assert_eq!(
+        why.said,
+        "The claim changed hands or ended, so nothing was written. Load the issue again to see who \
+         holds it."
+    );
+    // Sent once, and only from the holder that was read, for gonk recorded no principal.
+    let sent = written(&scene.door);
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].contains(&"from=robin".to_string()), "{sent:?}");
+    // gonk's own words to a certificate that cannot close (ikigai-ledger 0.28.5): a denial, and
+    // the sentence still does not send anybody to fix the grant.
+    *scene.door.write.lock().unwrap() = Write::Refuses(|| {
+        Error::Denied(
+            "my-app#12 is held by robin, and this capability acts as `another`: a claim taken as a \
+             principal is released by that principal"
+                .into(),
+        )
+    });
+    let raced = scene.gonk.set_state("my-app", id, State::Open, "robin");
+    assert_eq!(raced.unwrap_err().error().said, why.said);
+}
+
+#[test]
+fn gonks_refusal_of_a_claim_is_a_sentence_a_person_can_act_on() {
+    let scene = scene(Answer::Text(guarded_item().to_string()));
+    let id = "urn:iki:ledger:my-app:item:01test12";
+    let test = |write, expected: &str| {
+        *scene.door.write.lock().unwrap() = write;
+        let result = scene.gonk.set_state("my-app", id, State::Claimed, "robin");
+        assert_eq!(result.unwrap_err().error().said, expected);
+    };
+    test(
+        Write::Refuses(|| Error::Denied("no grant".into())),
+        "This program does not have the right to claim or release items in `my-app`, so \
+         nothing was written; see Allow claiming and releasing in the README.",
+    );
+    test(
+        Write::Refuses(|| {
+            Error::Conflict(
+                "my-app#12 was not claimed: its ready condition is not met. Nothing was written."
+                    .into(),
+            )
+        }),
+        "This item is not ready to be claimed, so nothing was written. Its page on gonk says what \
+         it waits for.",
+    );
+    test(
+        Write::Refuses(|| Error::Conflict("my-app#12 is offered to sam until then".into())),
+        "This item is offered to somebody waiting for it, so nothing was written. Its page on \
+         gonk says until when.",
+    );
+    test(
+        Write::Refuses(|| {
+            Error::Conflict("my-app#12 is closed: closed work is held by nobody".into())
+        }),
+        "This item was closed, so nothing was written. Load the issue again.",
+    );
+    // Nothing is sent a second time, and never with `takeover` or `early`.
+    let sent = written(&scene.door);
+    assert_eq!(sent.len(), 4);
+    for write in sent {
+        assert!(
+            write
+                .iter()
+                .all(|arg| !arg.starts_with("takeover=") && !arg.starts_with("early=")),
+            "{write:?}"
+        );
+    }
+}

@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use ikigai_t3_adapter::door::Door;
 use ikigai_t3_adapter::gonk::{
-    Comments, Gonk, GonkError, GonkState, Items, State, Team, Unwritten,
+    Action, Comments, Gonk, GonkError, GonkState, Items, State, Team, Unwritten,
 };
 use ikigai_t3_adapter::items::{Ask, Claim, Comment, Item, Page, Sort, Status};
 use ikigai_t3_adapter::key::KeyFile;
@@ -25,6 +25,10 @@ use ikigai_t3_adapter::reads::PATIENCE;
 use ikigai_t3_adapter::schema::{self, Site};
 use ikigai_t3_adapter::PINNED_T3;
 use jiff::Timestamp;
+
+/// What gonk calls the fake's own certificate.
+pub const PRINCIPAL: &str =
+    "urn:iki:host:gonk:client:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 /// A file copied from the supported T3 release.
 pub fn pinned(file: &str) -> PathBuf {
@@ -77,6 +81,7 @@ pub fn item(number: u64, title: &str) -> Item {
         body: format!("The body of {title}."),
         status: Status::Open,
         closed_reason: None,
+        closed_at: None,
         digest: Some("test-digest".to_string()),
         awaiting: None,
         labels: Vec::new(),
@@ -256,26 +261,30 @@ impl GonkState for FakeGonk {
                 "gonk has no such issue now, so nothing was written. Load the issue again.",
             ))
         })?;
-        let action = ikigai_t3_adapter::gonk::state_change(
-            found,
-            state,
-            viewer,
-            "urn:iki:host:gonk:client:test",
-        )
-        .map_err(Unwritten::Refused)?;
+        let action = ikigai_t3_adapter::gonk::state_change(found, state, viewer, PRINCIPAL)
+            .map_err(Unwritten::Refused)?;
         if let Some(action) = action {
-            self.writes.lock().unwrap().push((
-                ledger.to_string(),
-                item.to_string(),
-                action.to_string(),
-            ));
-            if action == "reopen" {
-                found.status = Status::Open;
-                found.closed_reason = None;
-            } else {
-                found.status = Status::Closed;
-                found.closed_reason = Some(action.to_string());
-                found.claim = None;
+            self.writes
+                .lock()
+                .unwrap()
+                .push((ledger.to_string(), item.to_string(), action.name()));
+            match action {
+                Action::Reopen => {
+                    found.status = Status::Open;
+                    found.closed_reason = None;
+                }
+                Action::Close(reason) => {
+                    found.status = Status::Closed;
+                    found.closed_reason = Some(reason.to_string());
+                    found.claim = None;
+                }
+                Action::Claim { holder } => {
+                    found.claim = Some(Claim {
+                        holder,
+                        principal: Some(PRINCIPAL.to_string()),
+                    });
+                }
+                Action::Release { .. } => found.claim = None,
             }
         }
         Ok(())
@@ -322,6 +331,7 @@ impl Adapter {
         let site = Site {
             viewer: "robin".to_string(),
             page: "http://gonk.test".to_string(),
+            principal: PRINCIPAL.to_string(),
         };
         let schema = schema::schema_with_patience(gonk.clone(), site, gonk.patience);
         let (tell, told) = mpsc::channel();

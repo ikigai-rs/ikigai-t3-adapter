@@ -24,6 +24,7 @@ const GONK: &str = "t3-adapter.gonk";
 const GONK_PAGE: &str = "t3-adapter.gonk-page";
 const CERT_DIR: &str = "t3-adapter.cert-dir";
 const SERVER_CERT: &str = "t3-adapter.server-cert";
+const CLAIM_LEASE: &str = "t3-adapter.claim-lease";
 
 /// The port when the configuration names none.
 pub const DEFAULT_PORT: u16 = 1071;
@@ -50,7 +51,12 @@ pub struct Settings {
     pub cert_dir: PathBuf,
     /// The certificate gonk must present.
     pub server_cert: PathBuf,
+    /// How long a claim made from T3 lasts, in whole seconds.
+    pub claim_lease: u64,
 }
+
+/// How long a claim lasts when `t3-adapter.claim-lease` is not set: 7 days.
+pub const DEFAULT_CLAIM_LEASE: u64 = 7 * 24 * 60 * 60;
 
 /// The config home: the directory given with `--config-home`, or the one every ikigai program uses.
 pub fn home(flag: Option<PathBuf>) -> Result<PathBuf, String> {
@@ -82,6 +88,7 @@ fn parse(text: &str, home: &Path) -> Result<Settings, String> {
     let mut gonk_page = None;
     let mut cert_dir = None;
     let mut server_cert = None;
+    let mut claim_lease = None;
     for line in text.lines().map(str::trim) {
         if !is_ours(line) {
             continue;
@@ -101,11 +108,12 @@ fn parse(text: &str, home: &Path) -> Result<Settings, String> {
             GONK_PAGE => &mut gonk_page,
             CERT_DIR => &mut cert_dir,
             SERVER_CERT => &mut server_cert,
+            CLAIM_LEASE => &mut claim_lease,
             _ => {
                 return Err(format!(
                     "`{key}` is not a setting of this program, which reads {PORT}, {VIEWER}, \
-                     {GONK}, {GONK_PAGE}, {CERT_DIR} and {SERVER_CERT}. It always listens on \
-                     127.0.0.1, and no setting changes that."
+                     {GONK}, {GONK_PAGE}, {CERT_DIR}, {SERVER_CERT} and {CLAIM_LEASE}. It always \
+                     listens on 127.0.0.1, and no setting changes that."
                 ))
             }
         };
@@ -128,7 +136,29 @@ fn parse(text: &str, home: &Path) -> Result<Settings, String> {
             None => cert_dir.join("server.crt"),
         },
         cert_dir,
+        claim_lease: claim_lease.map_or(Ok(DEFAULT_CLAIM_LEASE), |v| read_lease(&v))?,
     })
+}
+
+/// A length of time, as jiff reads one: `7d`, `36h`, `P7D`. A month and a year have no one length,
+/// and are refused.
+fn read_lease(value: &toml::Value) -> Result<u64, String> {
+    use jiff::{SpanRelativeTo, Unit};
+    value
+        .as_str()
+        .and_then(|text| text.trim().parse::<jiff::Span>().ok())
+        .and_then(|span| {
+            span.total((Unit::Second, SpanRelativeTo::days_are_24_hours()))
+                .ok()
+        })
+        .filter(|seconds| (60.0..=10.0 * 365.0 * 86400.0).contains(seconds))
+        .map(|seconds| seconds.round() as u64)
+        .ok_or_else(|| {
+            format!(
+                "`{CLAIM_LEASE}` must be a length of time in quotes from a minute to ten years, \
+                 such as \"7d\" or \"36h\"."
+            )
+        })
 }
 
 /// Whether a line sets something of this program's, however it is spelled: TOML also allows spaces
@@ -283,6 +313,28 @@ mod tests {
         let ours = Path::new("/home/robin/.config/ikigai/t3-adapter/gonk");
         assert_eq!(settings.cert_dir, ours);
         assert_eq!(settings.server_cert, ours.join("server.crt"));
+        assert_eq!(settings.claim_lease, 7 * 24 * 3600);
+    }
+
+    #[test]
+    fn a_claim_lasts_as_long_as_set() {
+        for (value, seconds) in [
+            ("7d", 604_800),
+            ("36h", 129_600),
+            ("P2D", 172_800),
+            ("90m", 5400),
+        ] {
+            let line = format!("t3-adapter.claim-lease = \"{value}\"");
+            assert_eq!(parse(&line).unwrap().claim_lease, seconds, "{value}");
+        }
+        for value in ["\"1s\"", "\"1mo\"", "\"P1Y\"", "\"soon\"", "7", "\"\""] {
+            let line = format!("t3-adapter.claim-lease = {value}");
+            let refused = parse(&line).unwrap_err();
+            assert!(
+                refused.contains("must be a length of time"),
+                "{value}: {refused}"
+            );
+        }
     }
 
     #[test]

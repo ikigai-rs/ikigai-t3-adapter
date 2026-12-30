@@ -1,7 +1,7 @@
 //! What the adapter reads and writes through gonk, as traits, so the door and the
 //! schema are tested without one.
 
-use crate::items::{Ask, Item, Page};
+use crate::items::{Ask, Claim, Item, Page};
 use crate::text::brief;
 
 /// A ledger the adapter may read, with the short code T3 shows for it. T3 calls this a team.
@@ -53,32 +53,150 @@ pub trait Gonk: Items + Comments + GonkState {
     fn teams(&self) -> Result<Vec<Team>, GonkError>;
 }
 
-/// A state T3 can request.
+/// A state T3 can request, or the assignee it can set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
     Open,
+    /// The state "Claimed", or `assigneeId` set to the viewer.
     Claimed,
     Done,
     Duplicate,
     Wontfix,
+    /// `assigneeId: null`.
+    Unassigned,
 }
 
-/// Decide on a write from the item read immediately before it.
+/// The one write a state change makes, decided from the item read just before it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    /// `close` with this reason.
+    Close(&'static str),
+    Reopen,
+    /// `claim` with this holder: the viewer, or, to renew a claim of our own, the holder read.
+    Claim {
+        holder: String,
+    },
+    /// The Delete of `claim`. `from` is the principal gonk recorded, and the holder only when it
+    /// recorded none. A name is not enough: gonk lets a certificate that can also close release
+    /// any claim whose holder has that name, whoever took it.
+    Release {
+        from: String,
+    },
+}
+
+impl Action {
+    /// A short name, for a log and for a test.
+    pub fn name(&self) -> String {
+        match self {
+            Action::Close(reason) => reason.to_string(),
+            Action::Reopen => "reopen".to_string(),
+            Action::Claim { holder } => format!("claim as {holder}"),
+            Action::Release { from } => format!("release from {from}"),
+        }
+    }
+}
+
+/// Whether a claim is this program's own: the principal gonk recorded is this program's
+/// certificate, or gonk recorded none and the holder is the viewer.
+pub fn is_own(claim: &Claim, viewer: &str, principal: &str) -> bool {
+    match &claim.principal {
+        Some(recorded) => recorded == principal,
+        None => claim.holder == viewer,
+    }
+}
+
+/// Refuses a write to another person's claim, by the holder's name.
+fn claimed_by_another(claim: &Claim, viewer: &str, what: &str) -> GonkError {
+    GonkError::new(format!(
+        "This item is claimed by {}, so nothing was written. {what}",
+        brief(&shown_holder(claim, viewer))
+    ))
+}
+
+/// The holder's name. Under the viewer's own name it says which certificate, or the person reads
+/// that only they can release what they are being refused.
+fn shown_holder(claim: &Claim, viewer: &str) -> String {
+    match &claim.principal {
+        Some(principal) if claim.holder == viewer => {
+            format!(
+                "{viewer} from another certificate, {}",
+                certificate_name(principal)
+            )
+        }
+        _ => claim.holder.clone(),
+    }
+}
+
+/// A principal gonk recorded for a certificate as `client` and the first 12 characters of its
+/// fingerprint, which `ikigai-gonk client list` shows. Anything else is returned as it is.
+pub fn certificate_name(recorded: &str) -> String {
+    match recorded.strip_prefix(crate::quic::PRINCIPAL) {
+        Some(fingerprint)
+            if fingerprint.len() == 64 && fingerprint.bytes().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            format!("client {}", &fingerprint[..12])
+        }
+        _ => recorded.to_string(),
+    }
+}
+
+/// Decide on a write from the item read immediately before it. `principal` is the IRI gonk gives
+/// this program's certificate. `None` is a change already made, which writes nothing.
 pub fn state_change(
     item: &Item,
     state: State,
     viewer: &str,
     principal: &str,
-) -> Result<Option<&'static str>, GonkError> {
+) -> Result<Option<Action>, GonkError> {
     use crate::items::Status;
-    if state == State::Claimed || (state == State::Open && item.claim.is_some()) {
-        return Err(GonkError::new(
-            "Claim or release this item on gonk's page, so nothing was written.",
-        ));
+    let closed = item.status == Status::Closed;
+    let own = |claim: &Claim| is_own(claim, viewer, principal);
+    let awaits = item.awaiting.as_deref() == Some("dispatcher");
+    match state {
+        State::Claimed => {
+            if closed {
+                return Err(GonkError::new(
+                    "A closed item cannot be claimed, so nothing was written. Reopen it first.",
+                ));
+            }
+            if let Some(claim) = item.claim.as_ref().filter(|c| !own(c)) {
+                return Err(claimed_by_another(
+                    claim,
+                    viewer,
+                    "Only they can release it, on gonk's page.",
+                ));
+            }
+            if awaits {
+                return Err(GonkError::new(
+                    "This item awaits its dispatcher, so nothing was written. Claim it on gonk's \
+                     page.",
+                ));
+            }
+            let holder = item.claim.as_ref().map_or(viewer, |own| &own.holder);
+            return Ok(Some(Action::Claim {
+                holder: holder.to_string(),
+            }));
+        }
+        State::Unassigned | State::Open if !closed || state == State::Unassigned => {
+            let Some(claim) = &item.claim else {
+                return Ok(None);
+            };
+            if !own(claim) {
+                return Err(claimed_by_another(
+                    claim,
+                    viewer,
+                    "Only they can release it, on gonk's page.",
+                ));
+            }
+            return Ok(Some(Action::Release {
+                from: claim.principal.as_ref().unwrap_or(&claim.holder).clone(),
+            }));
+        }
+        _ => {}
     }
-    if item.status == Status::Closed {
+    if closed {
         if state == State::Open {
-            return Ok(Some("reopen"));
+            return Ok(Some(Action::Reopen));
         }
         let same = match state {
             State::Done => item.closed_reason.as_deref() == Some("done"),
@@ -94,29 +212,23 @@ pub fn state_change(
             ))
         };
     }
-    if state == State::Open {
-        return Ok(None);
+    if let Some(claim) = item.claim.as_ref().filter(|c| !own(c)) {
+        return Err(claimed_by_another(
+            claim,
+            viewer,
+            "Release the claim on gonk's page first.",
+        ));
     }
-    if let Some(claim) = &item.claim {
-        let own = match &claim.principal {
-            Some(p) => p == principal,
-            None => claim.holder == viewer,
-        };
-        if !own {
-            return Err(GonkError::new(format!("This item is claimed by {}, so nothing was written. Release the claim on gonk's page first.", brief(&claim.holder))));
-        }
-    }
-    if item.awaiting.as_deref() == Some("dispatcher") {
+    if awaits {
         return Err(GonkError::new(
             "This item awaits its dispatcher, so nothing was written. Close it on gonk's page.",
         ));
     }
-    Ok(Some(match state {
+    Ok(Some(Action::Close(match state {
         State::Done => "done",
         State::Duplicate => "duplicate",
-        State::Wontfix => "wontfix",
-        _ => unreachable!(),
-    }))
+        _ => "wontfix",
+    })))
 }
 
 /// A state change reads the current item before it writes.

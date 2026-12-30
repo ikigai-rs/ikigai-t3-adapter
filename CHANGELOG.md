@@ -7,7 +7,21 @@ that carries it.
 
 - The label picker now finds labels even if only older issues use them. It covers open and
   closed issues across the ledger and tells T3 when there are more than 250 distinct labels.
-
+- With a grant explicitly allowing it, T3 can claim an item for `t3-adapter.viewer`, from the
+  assignee menu or the state Claimed, and release it, by choosing nobody or the state Open.
+  The menu offers only the viewer. Somebody else's claim, even under the viewer's name from another
+  certificate, is refused with a sentence that names the holder, before anything is sent. A
+  release names the certificate it read, so a claim that changed hands meanwhile is not dropped.
+  T3's menus cannot renew a claim: choosing yourself again releases it. Nothing is sent with `takeover` or `early`. See "Allow claiming
+  and releasing" in the README.
+- New setting `t3-adapter.claim-lease`, 7 days unless set: how long a claim from T3 lasts. An
+  expired lease does not free the item; gonk shows it as expired. Nothing persisted changes, and an
+  existing grant does exactly what it did.
+- Certificates are shown by names people can read: this program's own as `t3-adapter.viewer`, and
+  any other as `client` and the first 12 characters of its fingerprint, in authors, assignees and
+  comment authors. The whole IRI stays in the id.
+- The README's "What the key allows" says again what a copied key cannot do.
+- T3 receives the closing date when gonk supplies one.
 - With a grant explicitly allowing it, T3 can close an item as done, duplicate or without work,
   and reopen it. The adapter checks the current claim and dispatcher hand-back, sends the item
   digest as a write guard, and reports an uncertain outcome if the answer is lost. Claims can still
