@@ -812,7 +812,7 @@ fn a_claim_sends_the_item_the_viewer_and_the_lease_and_nothing_else() {
 }
 
 #[test]
-fn a_release_is_a_delete_from_the_holder_that_was_read() {
+fn a_release_is_a_delete_from_the_principal_that_was_read() {
     let scene = scene(Answer::NotFound);
     let elsewhere = tempfile::tempdir().unwrap();
     let ours = scene
@@ -845,7 +845,7 @@ fn a_release_is_a_delete_from_the_holder_that_was_read() {
         written(&scene.door),
         vec![vec![
             "delete urn:iki:ledger:my-app:claim".to_string(),
-            "from=robin".to_string(),
+            format!("from={ours}"),
             format!("item={id}"),
         ]]
     );
@@ -868,12 +868,24 @@ fn a_release_raced_by_a_new_holder_does_not_drop_the_new_claim() {
     };
     assert_eq!(
         why.said,
-        "The claim changed hands, so nothing was written. Load the issue again to see who holds it."
+        "The claim changed hands or ended, so nothing was written. Load the issue again to see who \
+         holds it."
     );
-    // Sent once, and only from the holder that was read.
+    // Sent once, and only from the holder that was read, for gonk recorded no principal.
     let sent = written(&scene.door);
     assert_eq!(sent.len(), 1);
     assert!(sent[0].contains(&"from=robin".to_string()), "{sent:?}");
+    // gonk's own words to a certificate that cannot close (ikigai-ledger 0.28.5): a denial, and
+    // the sentence still does not send anybody to fix the grant.
+    *scene.door.write.lock().unwrap() = Write::Refuses(|| {
+        Error::Denied(
+            "my-app#12 is held by robin, and this capability acts as `another`: a claim taken as a \
+             principal is released by that principal"
+                .into(),
+        )
+    });
+    let raced = scene.gonk.set_state("my-app", id, State::Open, "robin");
+    assert_eq!(raced.unwrap_err().error().said, why.said);
 }
 
 #[test]

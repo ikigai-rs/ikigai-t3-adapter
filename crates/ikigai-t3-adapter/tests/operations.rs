@@ -614,24 +614,33 @@ fn claims_renews_and_releases_from_the_menu_and_from_the_state() {
     // The menu claims, and claiming again renews.
     done(assign(&adapter, json!("author:robin")));
     done(assign(&adapter, json!("author:robin")));
-    assert_eq!(writes(&adapter), ["claim", "claim"]);
+    assert_eq!(writes(&adapter), ["claim as robin", "claim as robin"]);
     let claim = adapter.gonk.items.lock().unwrap()[0].claim.clone().unwrap();
     assert_eq!(claim.holder, "robin");
-    // Choosing nobody releases it, from the holder that was read.
+    // Choosing nobody releases it, from the principal that was read.
     done(assign(&adapter, Value::Null));
-    assert_eq!(writes(&adapter)[2], "release from robin");
+    let ours = format!("release from {}", common::PRINCIPAL);
+    assert_eq!(writes(&adapter)[2], ours);
     // The state does the same.
     done(state(&adapter, "gonk-claimed"));
     done(state(&adapter, "gonk-claimed"));
     done(state(&adapter, "gonk-open"));
     assert_eq!(
         writes(&adapter)[3..],
-        ["claim", "claim", "release from robin"]
+        ["claim as robin", "claim as robin", ours.as_str()]
     );
     // A claim gonk recorded with no principal, under the viewer's name, is the viewer's too.
     adapter.gonk.items.lock().unwrap()[0].claim = common::claimed_by("robin");
     done(state(&adapter, "gonk-open"));
     assert_eq!(writes(&adapter)[6], "release from robin");
+    // A claim this certificate took under another name is renewed under that name.
+    let mut older = common::claimed_by("t3-adapter").unwrap();
+    older.principal = Some(common::PRINCIPAL.to_string());
+    adapter.gonk.items.lock().unwrap()[0].claim = Some(older);
+    done(state(&adapter, "gonk-claimed"));
+    assert_eq!(writes(&adapter)[7], "claim as t3-adapter");
+    done(assign(&adapter, Value::Null));
+    assert_eq!(writes(&adapter)[8], ours);
     // The issue shows the viewer as its assignee, and "assigned to me" finds it.
     done(assign(&adapter, json!("author:robin")));
     let mine = json!({
@@ -673,8 +682,13 @@ fn another_persons_claim_is_never_taken_or_released() {
             .clone()
             .unwrap()
             .holder;
+        // Under the viewer's own name, the sentence says which certificate.
+        let who = match holder.as_str() {
+            "robin" => "robin from another certificate, client fedcba987654",
+            other => other,
+        };
         let refused = format!(
-            "This item is claimed by {holder}, so nothing was written. Only they can release it, \
+            "This item is claimed by {who}, so nothing was written. Only they can release it, \
              on gonk's page."
         );
         assert_eq!(assign(&adapter, json!("author:robin")).refusal(), refused);
@@ -789,6 +803,8 @@ fn another_update_field_refuses_the_whole_request() {
         json!({"description": "x", "stateId": "gonk-done"}),
         json!({"labelIds": [], "stateId": "gonk-done"}),
         json!({"assigneeId": null, "stateId": "gonk-done"}),
+        json!({"assigneeId": null, "stateId": null}),
+        json!({"assigneeId": "author:robin", "stateId": null}),
     ] {
         let reply = adapter
             .call()
@@ -830,7 +846,7 @@ fn only_the_certificate_principal_or_legacy_viewer_is_our_claim() {
         claim.principal = Some("urn:iki:host:gonk:client:other".into());
         items[0].claim = Some(claim);
     }
-    assert_eq!(state(&adapter, "gonk-done").refusal(), "This item is claimed by robin, so nothing was written. Release the claim on gonk's page first.");
+    assert_eq!(state(&adapter, "gonk-done").refusal(), "This item is claimed by robin from another certificate, urn:iki:host:gonk:client:other, so nothing was written. Release the claim on gonk's page first.");
     assert!(adapter.gonk.written().is_empty());
 }
 

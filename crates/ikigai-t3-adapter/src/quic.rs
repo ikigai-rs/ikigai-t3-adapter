@@ -181,14 +181,13 @@ impl QuicGonk {
         &self,
         ledger: &str,
         item: &str,
-        viewer: &str,
         read: &Item,
         action: &Action,
     ) -> Result<Request, GonkError> {
         let (verb, endpoint) = match action {
             Action::Close(_) => (Verb::Sink, "close"),
             Action::Reopen => (Verb::Sink, "reopen"),
-            Action::Claim => (Verb::Sink, "claim"),
+            Action::Claim { .. } => (Verb::Sink, "claim"),
             Action::Release { .. } => (Verb::Delete, "claim"),
         };
         let iri = Iri::parse(format!("urn:iki:ledger:{ledger}:{endpoint}"))
@@ -200,8 +199,8 @@ impl QuicGonk {
                 .with_arg("if_digest", arg(digest_of(read)?))
                 .with_arg("reason", arg(reason)),
             Action::Reopen => request.with_arg("if_digest", arg(digest_of(read)?)),
-            Action::Claim => request
-                .with_arg("content", arg(viewer))
+            Action::Claim { holder } => request
+                .with_arg("content", arg(holder))
                 .with_arg("lease", arg(&self.lease)),
             Action::Release { from } => request.with_arg("from", arg(from)),
         })
@@ -368,14 +367,18 @@ impl QuicGonk {
 
     fn state_unwritten(&self, e: &Error, ledger: &str, action: &Action) -> Unwritten {
         let words = Some(e.to_string());
-        let claiming = matches!(action, Action::Claim | Action::Release { .. });
+        let claiming = matches!(action, Action::Claim { .. } | Action::Release { .. });
+        let changed = "The claim changed hands or ended, so nothing was written. Load the issue again to see who holds it.";
         let said = match e {
+            // Without the close grant, gonk refuses to release another certificate's claim as a
+            // denial and not as a conflict. The grant is not what is wrong.
+            Error::Denied(why) if claiming && why.to_string().contains("is held by") => changed.to_string(),
             Error::Denied(_) if claiming => format!("This program does not have the right to claim or release items in `{ledger}`, so nothing was written; see Allow claiming and releasing in the README."),
             Error::Denied(_) => format!("This program does not have the right to close or reopen items in `{ledger}`, so nothing was written; see Allow closing and reopening in the README."),
             Error::Conflict(message) if claiming && message.contains("ready condition") => "This item is not ready to be claimed, so nothing was written. Its page on gonk says what it waits for.".to_string(),
             Error::Conflict(message) if claiming && message.contains("is offered to") => "This item is offered to somebody waiting for it, so nothing was written. Its page on gonk says until when.".to_string(),
             Error::Conflict(message) if claiming && message.contains("closed") => "This item was closed, so nothing was written. Load the issue again.".to_string(),
-            Error::Conflict(_) if claiming => "The claim changed hands, so nothing was written. Load the issue again to see who holds it.".to_string(),
+            Error::Conflict(_) if claiming => changed.to_string(),
             Error::Conflict(message) if message.contains("expected digest") => "The item changed, so nothing was written; load the issue again.".to_string(),
             Error::Conflict(message) if message.contains("close condition") => "The item's close condition did not hold, so nothing was written; check it on gonk's page.".to_string(),
             Error::Conflict(_) => "gonk refused the state change, so nothing was written. Check the adapter's log for its reason.".to_string(),
@@ -782,7 +785,7 @@ impl GonkState for QuicGonk {
                     return Ok(());
                 };
                 let request = gonk
-                    .state_request(&ledger, &item, &viewer, &doc.item, &action)
+                    .state_request(&ledger, &item, &doc.item, &action)
                     .map_err(Unwritten::NotSent)?;
                 {
                     let mut sent = shared.lock().unwrap_or_else(PoisonError::into_inner);

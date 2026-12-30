@@ -356,8 +356,14 @@ impl Mutation {
         {
             return unsupported_change();
         }
+        // `stateId: null` is a field too, and asks for nothing gonk has.
+        let state_id = match &input.state_id {
+            MaybeUndefined::Undefined => None,
+            MaybeUndefined::Null => return unsupported_change(),
+            MaybeUndefined::Value(state) => Some(state.as_str()),
+        };
         let viewer = &ctx.data::<Site>()?.viewer;
-        let state = match (&input.assignee_id, input.state_id.as_deref()) {
+        let state = match (&input.assignee_id, state_id) {
             (MaybeUndefined::Undefined, Some("gonk-open")) => State::Open,
             (MaybeUndefined::Undefined, Some("gonk-claimed")) => State::Claimed,
             (MaybeUndefined::Undefined, Some("gonk-done")) => State::Done,
@@ -486,15 +492,7 @@ impl User {
         let shown = if recorded == site.principal {
             site.viewer.clone()
         } else {
-            match recorded.strip_prefix(crate::quic::PRINCIPAL) {
-                Some(fingerprint)
-                    if fingerprint.len() == 64
-                        && fingerprint.bytes().all(|b| b.is_ascii_hexdigit()) =>
-                {
-                    format!("client {}", &fingerprint[..12])
-                }
-                _ => recorded.to_string(),
-            }
+            crate::gonk::certificate_name(recorded)
         };
         User {
             display_name: shown.clone(),
@@ -1156,7 +1154,7 @@ pub struct IssueUpdateInput {
     pub description: MaybeUndefined<String>,
     pub label_ids: MaybeUndefined<Vec<String>>,
     pub assignee_id: MaybeUndefined<String>,
-    pub state_id: Option<String>,
+    pub state_id: MaybeUndefined<String>,
 }
 
 #[derive(InputObject)]

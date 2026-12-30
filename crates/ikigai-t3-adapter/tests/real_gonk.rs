@@ -17,6 +17,8 @@ use common::generated::Generated;
 use common::program::{run, text, Serving};
 use common::real_gonk::{Client, Gonk};
 use ikigai_core::{Error, Verb};
+use ikigai_t3_adapter::gonk::{state_change, Action, State};
+use ikigai_t3_adapter::items::Item;
 use serde_json::{json, Value};
 
 fn configure(home: &Path, gonk: &Gonk, folder: &Path) {
@@ -823,16 +825,23 @@ fn t3_claims_renews_and_releases_its_own_claims_with_the_smallest_grant() {
         )
         .unwrap();
     let theirs = read(2);
-    let refused = "This item is claimed by robin, so nothing was written. Only they can release \
-                   it, on gonk's page.";
-    assert_eq!(update(2, json!({ "assigneeId": null })).refusal(), refused);
+    let theirs_as = theirs["item"]["claim"]["principal"].as_str().unwrap();
+    let refused = format!(
+        "This item is claimed by robin from another certificate, client {}, so nothing was \
+         written. Only they can release it, on gonk's page.",
+        &theirs_as["urn:iki:host:gonk:client:".len()..][..12]
+    );
+    assert_eq!(
+        update(2, json!({ "assigneeId": null })).refusal(),
+        refused.as_str()
+    );
     assert_eq!(
         update(2, json!({ "stateId": "gonk-open" })).refusal(),
-        refused
+        refused.as_str()
     );
     assert_eq!(
         update(2, json!({ "stateId": "gonk-claimed" })).refusal(),
-        refused
+        refused.as_str()
     );
     assert_eq!(read(2)["item"], theirs["item"]);
     // Nor can the grant itself release it, or file, edit or close.
@@ -850,4 +859,47 @@ fn t3_claims_renews_and_releases_its_own_claims_with_the_smallest_grant() {
         );
     }
     assert_eq!(read(2)["item"], theirs["item"]);
+}
+
+/// With the close grant too, gonk checks a release only against `from`. So `from` is the principal
+/// that was read, and another certificate's claim under the same name stays.
+#[test]
+#[ignore = "needs the released ikigai-gonk; run with `cargo test --test real_gonk -- --ignored`"]
+fn a_release_with_the_close_grant_never_drops_another_certificates_claim() {
+    let mut gonk = Gonk::scratch();
+    let writer = gonk.add("writer", &["my-app=write"]);
+    let scopes = [
+        CLAIM_SCOPES[0],
+        CLAIM_SCOPES[1],
+        "urn:cap:ledger:close:my-app",
+    ];
+    let folder = gonk.add_with("t3-adapter", &["my-app=read"], &scopes);
+    gonk.start();
+    let writer = Client::with(&writer, gonk.address);
+    let ours = Client::with(&folder, gonk.address);
+    writer.file("my-app", "Passed on").unwrap();
+    let claim = "urn:iki:ledger:my-app:claim";
+    let read = || -> Item {
+        let args = [("as", "application/json")];
+        let answer = writer
+            .issue(Verb::Source, "urn:iki:ledger:my-app:item:1", &args)
+            .unwrap();
+        let whole: Value = serde_json::from_slice(&answer.bytes).unwrap();
+        serde_json::from_value(whole["item"].clone()).unwrap()
+    };
+    let robin = [("item", "1"), ("content", "robin")];
+    ours.issue(Verb::Sink, claim, &robin).unwrap();
+    let was_read = read();
+    let me = was_read.claim.clone().unwrap().principal.unwrap();
+    let release = state_change(&was_read, State::Unassigned, "robin", &me).unwrap();
+    let Some(Action::Release { from }) = release else {
+        panic!("{release:?}")
+    };
+    // Between that read and the release, the claim changes hands, under the same name.
+    writer.issue(Verb::Delete, claim, &[("item", "1")]).unwrap();
+    writer.issue(Verb::Sink, claim, &robin).unwrap();
+    let theirs = read().claim.unwrap();
+    let answer = ours.issue(Verb::Delete, claim, &[("item", "1"), ("from", &from)]);
+    assert!(matches!(answer, Err(Error::Conflict(_))), "{answer:?}");
+    assert_eq!(read().claim.unwrap().principal, theirs.principal);
 }

@@ -72,10 +72,13 @@ pub enum Action {
     /// `close` with this reason.
     Close(&'static str),
     Reopen,
-    /// `claim` with the viewer as its holder. Claiming an item already held renews it.
-    Claim,
-    /// The Delete of `claim`, with the holder read as `from`, so a claim that changed hands
-    /// meanwhile is not dropped.
+    /// `claim` with this holder: the viewer, or, to renew a claim of our own, the holder read.
+    Claim {
+        holder: String,
+    },
+    /// The Delete of `claim`. `from` is the principal gonk recorded, and the holder only when it
+    /// recorded none. A name is not enough: gonk lets a certificate that can also close release
+    /// any claim whose holder has that name, whoever took it.
     Release {
         from: String,
     },
@@ -87,7 +90,7 @@ impl Action {
         match self {
             Action::Close(reason) => reason.to_string(),
             Action::Reopen => "reopen".to_string(),
-            Action::Claim => "claim".to_string(),
+            Action::Claim { holder } => format!("claim as {holder}"),
             Action::Release { from } => format!("release from {from}"),
         }
     }
@@ -103,16 +106,38 @@ pub fn is_own(claim: &Claim, viewer: &str, principal: &str) -> bool {
 }
 
 /// Refuses a write to another person's claim, by the holder's name.
-fn claimed_by_another(claim: &Claim, what: &str) -> GonkError {
+fn claimed_by_another(claim: &Claim, viewer: &str, what: &str) -> GonkError {
     GonkError::new(format!(
         "This item is claimed by {}, so nothing was written. {what}",
-        brief(&shown_holder(claim))
+        brief(&shown_holder(claim, viewer))
     ))
 }
 
-/// The holder, as T3 shows a person.
-fn shown_holder(claim: &Claim) -> String {
-    claim.holder.clone()
+/// The holder's name. Under the viewer's own name it says which certificate, or the person reads
+/// that only they can release what they are being refused.
+fn shown_holder(claim: &Claim, viewer: &str) -> String {
+    match &claim.principal {
+        Some(principal) if claim.holder == viewer => {
+            format!(
+                "{viewer} from another certificate, {}",
+                certificate_name(principal)
+            )
+        }
+        _ => claim.holder.clone(),
+    }
+}
+
+/// A principal gonk recorded for a certificate as `client` and the first 12 characters of its
+/// fingerprint, which `ikigai-gonk client list` shows. Anything else is returned as it is.
+pub fn certificate_name(recorded: &str) -> String {
+    match recorded.strip_prefix(crate::quic::PRINCIPAL) {
+        Some(fingerprint)
+            if fingerprint.len() == 64 && fingerprint.bytes().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            format!("client {}", &fingerprint[..12])
+        }
+        _ => recorded.to_string(),
+    }
 }
 
 /// Decide on a write from the item read immediately before it. `principal` is the IRI gonk gives
@@ -137,6 +162,7 @@ pub fn state_change(
             if let Some(claim) = item.claim.as_ref().filter(|c| !own(c)) {
                 return Err(claimed_by_another(
                     claim,
+                    viewer,
                     "Only they can release it, on gonk's page.",
                 ));
             }
@@ -146,7 +172,10 @@ pub fn state_change(
                      page.",
                 ));
             }
-            return Ok(Some(Action::Claim));
+            let holder = item.claim.as_ref().map_or(viewer, |own| &own.holder);
+            return Ok(Some(Action::Claim {
+                holder: holder.to_string(),
+            }));
         }
         State::Unassigned | State::Open if !closed || state == State::Unassigned => {
             let Some(claim) = &item.claim else {
@@ -155,11 +184,12 @@ pub fn state_change(
             if !own(claim) {
                 return Err(claimed_by_another(
                     claim,
+                    viewer,
                     "Only they can release it, on gonk's page.",
                 ));
             }
             return Ok(Some(Action::Release {
-                from: claim.holder.clone(),
+                from: claim.principal.as_ref().unwrap_or(&claim.holder).clone(),
             }));
         }
         _ => {}
@@ -185,6 +215,7 @@ pub fn state_change(
     if let Some(claim) = item.claim.as_ref().filter(|c| !own(c)) {
         return Err(claimed_by_another(
             claim,
+            viewer,
             "Release the claim on gonk's page first.",
         ));
     }

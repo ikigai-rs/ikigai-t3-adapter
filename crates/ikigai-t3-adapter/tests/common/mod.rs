@@ -266,9 +266,9 @@ impl GonkState for FakeGonk {
                     found.closed_reason = Some(reason.to_string());
                     found.claim = None;
                 }
-                Action::Claim => {
+                Action::Claim { holder } => {
                     found.claim = Some(Claim {
-                        holder: viewer.to_string(),
+                        holder,
                         principal: Some(PRINCIPAL.to_string()),
                     });
                 }

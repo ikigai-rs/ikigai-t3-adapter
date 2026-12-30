@@ -2,8 +2,9 @@
 
 Shows [gonk](https://github.com/ikigai-rs/ikigai-gonk) ledgers in the Issues panel of
 [T3 Code](https://github.com/pingdotgg/t3code), with no change to T3 and none to gonk. It reads, and
-it can write comments and close or reopen items where the grant allows it; see
-[Allow comments](#allow-comments) and [Allow closing and reopening](#allow-closing-and-reopening).
+where the grant allows it, it can write comments, close or reopen items, and claim or release them;
+see [Allow comments](#allow-comments), [Allow closing and reopening](#allow-closing-and-reopening)
+and [Allow claiming and releasing](#allow-claiming-and-releasing).
 Other changes are made on gonk's own page.
 
 ## If T3 says "Linear rejected the API key"
@@ -277,16 +278,19 @@ grant cannot file, edit or close.
 - **Only your own claim.** A claim is yours when gonk recorded it under this program's
   certificate, or recorded no certificate and its holder is `t3-adapter.viewer`. Anybody else's
   claim, even one under your name from another certificate, is neither taken nor released: T3 says
-  who holds it, and nothing is sent to gonk. The release names the holder it read, so if the claim
-  changed hands in the meantime gonk refuses it, and the new claim stays.
+  who holds it, and nothing is sent to gonk. The release names the certificate it read, so if the
+  claim changed hands in the meantime gonk refuses it, and the new claim stays.
 - **Not every item can be claimed.** A closed item is not claimed: reopen it first. An item awaiting
   its dispatcher is claimed on gonk's page. If gonk says the item is not ready, or is offered to
   somebody waiting for it, T3 says so and nothing is written. This program never asks gonk to
-  claim early or to take over a claim.
+  claim early or to take over a claim. gonk lets a certificate that can also close items claim one
+  that is offered to somebody waiting, and says nothing of it. Leave out the close scope if people
+  wait for items in that ledger.
 
-**How long a claim lasts.** A claim from T3 lasts `t3-adapter.claim-lease`, 7 days unless set. T3
-has no way to renew one, so choosing yourself again on an item you hold renews it for the whole
-lease from then. When the lease runs out, the item is not free by itself: gonk shows the lease as
+**How long a claim lasts.** A claim from T3 lasts `t3-adapter.claim-lease`, 7 days unless set. T3's
+menus cannot renew one: choosing yourself again on an item you hold clears the choice, which
+releases it. For longer work, set a longer lease. A program that asks for the state Claimed on an
+item you hold does renew it, for the whole lease from then. When the lease runs out, the item is not free by itself: gonk shows the lease as
 expired, and the claim stays until it is released or another person takes it over on gonk's page.
 
 ## What T3 shows
