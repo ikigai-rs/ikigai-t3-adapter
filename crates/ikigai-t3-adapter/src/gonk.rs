@@ -1,7 +1,7 @@
 //! What the adapter reads and writes through gonk, as traits, so the door and the
 //! schema are tested without one.
 
-use crate::items::{Ask, Item, Page};
+use crate::items::{Ask, Claim, Item, Page};
 use crate::text::brief;
 
 /// A ledger the adapter may read, with the short code T3 shows for it. T3 calls this a team.
@@ -53,32 +53,120 @@ pub trait Gonk: Items + Comments + GonkState {
     fn teams(&self) -> Result<Vec<Team>, GonkError>;
 }
 
-/// A state T3 can request.
+/// A state T3 can request, or the assignee it can set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
     Open,
+    /// The state "Claimed", or `assigneeId` set to the viewer.
     Claimed,
     Done,
     Duplicate,
     Wontfix,
+    /// `assigneeId: null`.
+    Unassigned,
 }
 
-/// Decide on a write from the item read immediately before it.
+/// The one write a state change makes, decided from the item read just before it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    /// `close` with this reason.
+    Close(&'static str),
+    Reopen,
+    /// `claim` with the viewer as its holder. Claiming an item already held renews it.
+    Claim,
+    /// The Delete of `claim`, with the holder read as `from`, so a claim that changed hands
+    /// meanwhile is not dropped.
+    Release {
+        from: String,
+    },
+}
+
+impl Action {
+    /// A short name, for a log and for a test.
+    pub fn name(&self) -> String {
+        match self {
+            Action::Close(reason) => reason.to_string(),
+            Action::Reopen => "reopen".to_string(),
+            Action::Claim => "claim".to_string(),
+            Action::Release { from } => format!("release from {from}"),
+        }
+    }
+}
+
+/// Whether a claim is this program's own: the principal gonk recorded is this program's
+/// certificate, or gonk recorded none and the holder is the viewer.
+pub fn is_own(claim: &Claim, viewer: &str, principal: &str) -> bool {
+    match &claim.principal {
+        Some(recorded) => recorded == principal,
+        None => claim.holder == viewer,
+    }
+}
+
+/// Refuses a write to another person's claim, by the holder's name.
+fn claimed_by_another(claim: &Claim, what: &str) -> GonkError {
+    GonkError::new(format!(
+        "This item is claimed by {}, so nothing was written. {what}",
+        brief(&shown_holder(claim))
+    ))
+}
+
+/// The holder, as T3 shows a person.
+fn shown_holder(claim: &Claim) -> String {
+    claim.holder.clone()
+}
+
+/// Decide on a write from the item read immediately before it. `principal` is the IRI gonk gives
+/// this program's certificate. `None` is a change already made, which writes nothing.
 pub fn state_change(
     item: &Item,
     state: State,
     viewer: &str,
     principal: &str,
-) -> Result<Option<&'static str>, GonkError> {
+) -> Result<Option<Action>, GonkError> {
     use crate::items::Status;
-    if state == State::Claimed || (state == State::Open && item.claim.is_some()) {
-        return Err(GonkError::new(
-            "Claim or release this item on gonk's page, so nothing was written.",
-        ));
+    let closed = item.status == Status::Closed;
+    let own = |claim: &Claim| is_own(claim, viewer, principal);
+    let awaits = item.awaiting.as_deref() == Some("dispatcher");
+    match state {
+        State::Claimed => {
+            if closed {
+                return Err(GonkError::new(
+                    "A closed item cannot be claimed, so nothing was written. Reopen it first.",
+                ));
+            }
+            if let Some(claim) = item.claim.as_ref().filter(|c| !own(c)) {
+                return Err(claimed_by_another(
+                    claim,
+                    "Only they can release it, on gonk's page.",
+                ));
+            }
+            if awaits {
+                return Err(GonkError::new(
+                    "This item awaits its dispatcher, so nothing was written. Claim it on gonk's \
+                     page.",
+                ));
+            }
+            return Ok(Some(Action::Claim));
+        }
+        State::Unassigned | State::Open if !closed || state == State::Unassigned => {
+            let Some(claim) = &item.claim else {
+                return Ok(None);
+            };
+            if !own(claim) {
+                return Err(claimed_by_another(
+                    claim,
+                    "Only they can release it, on gonk's page.",
+                ));
+            }
+            return Ok(Some(Action::Release {
+                from: claim.holder.clone(),
+            }));
+        }
+        _ => {}
     }
-    if item.status == Status::Closed {
+    if closed {
         if state == State::Open {
-            return Ok(Some("reopen"));
+            return Ok(Some(Action::Reopen));
         }
         let same = match state {
             State::Done => item.closed_reason.as_deref() == Some("done"),
@@ -94,29 +182,22 @@ pub fn state_change(
             ))
         };
     }
-    if state == State::Open {
-        return Ok(None);
+    if let Some(claim) = item.claim.as_ref().filter(|c| !own(c)) {
+        return Err(claimed_by_another(
+            claim,
+            "Release the claim on gonk's page first.",
+        ));
     }
-    if let Some(claim) = &item.claim {
-        let own = match &claim.principal {
-            Some(p) => p == principal,
-            None => claim.holder == viewer,
-        };
-        if !own {
-            return Err(GonkError::new(format!("This item is claimed by {}, so nothing was written. Release the claim on gonk's page first.", brief(&claim.holder))));
-        }
-    }
-    if item.awaiting.as_deref() == Some("dispatcher") {
+    if awaits {
         return Err(GonkError::new(
             "This item awaits its dispatcher, so nothing was written. Close it on gonk's page.",
         ));
     }
-    Ok(Some(match state {
+    Ok(Some(Action::Close(match state {
         State::Done => "done",
         State::Duplicate => "duplicate",
-        State::Wontfix => "wontfix",
-        _ => unreachable!(),
-    }))
+        _ => "wontfix",
+    })))
 }
 
 /// A state change reads the current item before it writes.

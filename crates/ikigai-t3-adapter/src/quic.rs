@@ -17,12 +17,15 @@ use serde::Deserialize;
 use tokio::sync::Semaphore;
 
 use crate::gonk::{
-    may_have_been_written, state_change, Comments, GonkError, GonkState, Inventory, Items, State,
-    Unwritten,
+    may_have_been_written, state_change, Action, Comments, GonkError, GonkState, Inventory, Items,
+    State, Unwritten,
 };
 use crate::items::{Ask, Item, Page, Sort, Status, MAX_NUMBER};
 use crate::reads::MAX_READS;
 use crate::text::brief;
+
+/// How long a claim lasts when `t3-adapter.claim-lease` is not set: 7 days, in gonk's words.
+pub const DEFAULT_LEASE: &str = "604800s";
 
 /// How long one read of gonk may take, connecting and the wait for a place included. T3 v0.1.17 sets no limit of its own
 /// on a call (`LinearApi.ts`, lines 245 to 263), so the first to give up there is Node's `fetch`,
@@ -56,6 +59,16 @@ pub struct Certificate {
     /// What gonk knows this program by: the SHA-256 of its certificate.
     pub fingerprint: String,
 }
+
+impl Certificate {
+    /// The IRI gonk records for what this certificate does.
+    pub fn principal(&self) -> String {
+        format!("{PRINCIPAL}{}", self.fingerprint)
+    }
+}
+
+/// What every certificate's IRI in gonk begins with.
+pub const PRINCIPAL: &str = "urn:iki:host:gonk:client:";
 
 impl CertificateFiles {
     pub fn client(&self) -> PathBuf {
@@ -133,6 +146,8 @@ pub struct QuicGonk {
     address: SocketAddr,
     files: CertificateFiles,
     limit: Duration,
+    /// How long a claim lasts, in gonk's words, such as `604800s`.
+    lease: String,
     /// One for each connection that may be open.
     places: Arc<Semaphore>,
 }
@@ -148,8 +163,48 @@ impl QuicGonk {
             address,
             files,
             limit,
+            lease: DEFAULT_LEASE.to_string(),
             places: Arc::new(Semaphore::new(MAX_READS)),
         }
+    }
+
+    /// Claims last this long, in gonk's words, such as `604800s`.
+    pub fn with_lease(mut self, lease: impl Into<String>) -> QuicGonk {
+        self.lease = lease.into();
+        self
+    }
+
+    /// The one write `action` makes. A close and a reopen are guarded by the digest read; a claim
+    /// and a release by gonk's own check of the holder, which `from` makes on a release. Nothing
+    /// here sends `takeover` or `early`.
+    fn state_request(
+        &self,
+        ledger: &str,
+        item: &str,
+        viewer: &str,
+        read: &Item,
+        action: &Action,
+    ) -> Result<Request, GonkError> {
+        let (verb, endpoint) = match action {
+            Action::Close(_) => (Verb::Sink, "close"),
+            Action::Reopen => (Verb::Sink, "reopen"),
+            Action::Claim => (Verb::Sink, "claim"),
+            Action::Release { .. } => (Verb::Delete, "claim"),
+        };
+        let iri = Iri::parse(format!("urn:iki:ledger:{ledger}:{endpoint}"))
+            .map_err(|e| self.answered(&e))?;
+        let arg = |value: &str| ArgRef::Inline(value.as_bytes().to_vec());
+        let request = Request::new(verb, iri).with_arg("item", arg(item));
+        Ok(match action {
+            Action::Close(reason) => request
+                .with_arg("if_digest", arg(digest_of(read)?))
+                .with_arg("reason", arg(reason)),
+            Action::Reopen => request.with_arg("if_digest", arg(digest_of(read)?)),
+            Action::Claim => request
+                .with_arg("content", arg(viewer))
+                .with_arg("lease", arg(&self.lease)),
+            Action::Release { from } => request.with_arg("from", arg(from)),
+        })
     }
 
     /// Reads one resource as JSON.
@@ -311,10 +366,16 @@ impl QuicGonk {
         }
     }
 
-    fn state_unwritten(&self, e: &Error, ledger: &str) -> Unwritten {
+    fn state_unwritten(&self, e: &Error, ledger: &str, action: &Action) -> Unwritten {
         let words = Some(e.to_string());
+        let claiming = matches!(action, Action::Claim | Action::Release { .. });
         let said = match e {
+            Error::Denied(_) if claiming => format!("This program does not have the right to claim or release items in `{ledger}`, so nothing was written; see Allow claiming and releasing in the README."),
             Error::Denied(_) => format!("This program does not have the right to close or reopen items in `{ledger}`, so nothing was written; see Allow closing and reopening in the README."),
+            Error::Conflict(message) if claiming && message.contains("ready condition") => "This item is not ready to be claimed, so nothing was written. Its page on gonk says what it waits for.".to_string(),
+            Error::Conflict(message) if claiming && message.contains("is offered to") => "This item is offered to somebody waiting for it, so nothing was written. Its page on gonk says until when.".to_string(),
+            Error::Conflict(message) if claiming && message.contains("closed") => "This item was closed, so nothing was written. Load the issue again.".to_string(),
+            Error::Conflict(_) if claiming => "The claim changed hands, so nothing was written. Load the issue again to see who holds it.".to_string(),
             Error::Conflict(message) if message.contains("expected digest") => "The item changed, so nothing was written; load the issue again.".to_string(),
             Error::Conflict(message) if message.contains("close condition") => "The item's close condition did not hold, so nothing was written; check it on gonk's page.".to_string(),
             Error::Conflict(_) => "gonk refused the state change, so nothing was written. Check the adapter's log for its reason.".to_string(),
@@ -694,7 +755,7 @@ impl GonkState for QuicGonk {
                     .files
                     .load()
                     .map_err(|e| Unwritten::NotSent(GonkError::new(e)))?;
-                let principal = format!("urn:iki:host:gonk:client:{}", cert.fingerprint);
+                let principal = cert.principal();
                 let connection = gonk
                     .connect_certificate(&cert)
                     .map_err(Unwritten::NotSent)?
@@ -720,23 +781,9 @@ impl GonkState for QuicGonk {
                 let Some(action) = action else {
                     return Ok(());
                 };
-                let digest = doc.item.digest.as_ref().ok_or_else(|| {
-                    Unwritten::NotSent(unreadable("gonk's item", "it has no digest"))
-                })?;
-                let endpoint = if action == "reopen" {
-                    "reopen"
-                } else {
-                    "close"
-                };
-                let iri = Iri::parse(format!("urn:iki:ledger:{ledger}:{endpoint}"))
-                    .map_err(|e| Unwritten::NotSent(gonk.answered(&e)))?;
-                let mut request = Request::new(Verb::Sink, iri)
-                    .with_arg("item", ArgRef::Inline(item.as_bytes().to_vec()))
-                    .with_arg("if_digest", ArgRef::Inline(digest.as_bytes().to_vec()));
-                if endpoint == "close" {
-                    request =
-                        request.with_arg("reason", ArgRef::Inline(action.as_bytes().to_vec()));
-                }
+                let request = gonk
+                    .state_request(&ledger, &item, &viewer, &doc.item, &action)
+                    .map_err(Unwritten::NotSent)?;
                 {
                     let mut sent = shared.lock().unwrap_or_else(PoisonError::into_inner);
                     if *sent == Sent::GaveUp || Instant::now() >= until {
@@ -747,7 +794,7 @@ impl GonkState for QuicGonk {
                 connection
                     .issue_streamed(request, &Capability::root(), &Default::default(), None)
                     .map(drop)
-                    .map_err(|e| gonk.state_unwritten(&e, &ledger))
+                    .map_err(|e| gonk.state_unwritten(&e, &ledger, &action))
             };
             let _ = tell.send(perform());
         });
@@ -764,6 +811,13 @@ impl GonkState for QuicGonk {
             }
         }
     }
+}
+
+/// The digest a close or a reopen is guarded by.
+fn digest_of(item: &Item) -> Result<&str, GonkError> {
+    item.digest
+        .as_deref()
+        .ok_or_else(|| unreadable("gonk's item", "it has no digest"))
 }
 
 /// `items` in gonk's own terms (ikigai-ledger 0.28.1, `endpoints.rs`, `filter_inputs`). The text of

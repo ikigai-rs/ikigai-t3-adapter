@@ -77,8 +77,9 @@ fn no_setting_opens_another_address() {
         (
             "t3-adapter.bind = \"0.0.0.0:0\"",
             "`t3-adapter.bind` is not a setting of this program, which reads t3-adapter.port, \
-             t3-adapter.viewer, t3-adapter.gonk, t3-adapter.gonk-page, t3-adapter.cert-dir and \
-             t3-adapter.server-cert. It always listens on 127.0.0.1, and no setting changes that.",
+             t3-adapter.viewer, t3-adapter.gonk, t3-adapter.gonk-page, t3-adapter.cert-dir, \
+             t3-adapter.server-cert and t3-adapter.claim-lease. It always listens on 127.0.0.1, \
+             and no setting changes that.",
         ),
         (
             "t3-adapter.host = \"0.0.0.0\"",

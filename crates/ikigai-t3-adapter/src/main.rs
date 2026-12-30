@@ -142,6 +142,7 @@ fn serve(home: Option<PathBuf>) -> Result<(), String> {
     let site = schema::Site {
         viewer: settings.viewer,
         page: settings.gonk_page,
+        principal: certificate.principal(),
     };
     let schema = schema::schema(Arc::new(ledgers), site);
     runtime.block_on(door.serve(schema, keys));
@@ -172,7 +173,8 @@ const COMMENTS_UNKNOWN: &str = "Whether gonk lets T3 comment in each of these le
 fn gonk(settings: &Settings) -> Result<(QuicGonk, Certificate), String> {
     let files = files(settings);
     let certificate = files.load()?;
-    Ok((QuicGonk::new(settings.gonk, files), certificate))
+    let gonk = QuicGonk::new(settings.gonk, files).with_lease(format!("{}s", settings.claim_lease));
+    Ok((gonk, certificate))
 }
 
 fn files(settings: &Settings) -> CertificateFiles {

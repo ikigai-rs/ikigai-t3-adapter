@@ -883,7 +883,15 @@ fn a_team_has_the_labels_of_its_items_and_five_states() {
     let labels = json!({ "nodes": [label("bug"), label("ui")], "pageInfo": last });
     assert_eq!(team["labels"], labels);
     let none = json!({ "nodes": [], "pageInfo": last });
-    assert_eq!(team["members"], none);
+    // The viewer and nobody else, so T3's menu offers only "you".
+    let robin = json!({
+        "id": "author:robin", "name": "robin", "displayName": "robin", "email": "",
+        "avatarUrl": null,
+    });
+    assert_eq!(
+        team["members"],
+        json!({ "nodes": [robin], "pageInfo": last })
+    );
     assert_eq!(team["templates"], json!({ "nodes": [] }));
     assert_eq!(data["issueLabels"], none);
     let ask = Ask {

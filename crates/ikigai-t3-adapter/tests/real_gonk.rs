@@ -672,3 +672,142 @@ fn a_changed_item_refuses_a_close_with_the_old_digest() {
     assert_eq!(after["item"]["status"], "open");
     assert_eq!(after["item"]["title"], "After");
 }
+
+/// The README's grant for claims: the read, and the two scopes a claim and a release need.
+const CLAIM_SCOPES: [&str; 2] = [
+    "urn:cap:ledger:claim:my-app",
+    "urn:cap:store:write:graph:urn:iki:ledger:graph:my-app",
+];
+
+#[test]
+#[ignore = "needs the released ikigai-gonk; run with `cargo test --test real_gonk -- --ignored`"]
+fn t3_claims_renews_and_releases_its_own_claims_with_the_smallest_grant() {
+    let mut gonk = Gonk::scratch();
+    let writer = gonk.add("writer", &["my-app=write"]);
+    let folder = gonk.add_with("t3-adapter", &["my-app=read"], &CLAIM_SCOPES);
+    let claim_only = gonk.add_with("claim-only", &["my-app=read"], &[CLAIM_SCOPES[0]]);
+    let graph_only = gonk.add_with("graph-only", &["my-app=read"], &[CLAIM_SCOPES[1]]);
+    gonk.start();
+    let writer = Client::with(&writer, gonk.address);
+    writer.file("my-app", "Mine to take").unwrap();
+    writer.file("my-app", "Somebody else's").unwrap();
+    // Neither scope on its own claims.
+    for limited in [&claim_only, &graph_only] {
+        let limited = Client::with(limited, gonk.address);
+        let answer = limited.issue(
+            Verb::Sink,
+            "urn:iki:ledger:my-app:claim",
+            &[("item", "1"), ("content", "robin")],
+        );
+        assert!(matches!(answer, Err(Error::Denied(_))), "{answer:?}");
+    }
+    let home = tempfile::tempdir().unwrap();
+    configure(home.path(), &gonk, &folder);
+    let mut settings = std::fs::read_to_string(home.path().join("config.toml")).unwrap();
+    settings.push_str("t3-adapter.viewer = \"robin\"\nt3-adapter.claim-lease = \"2h\"\n");
+    std::fs::write(home.path().join("config.toml"), settings).unwrap();
+    let adapter = Serving::configured(home.path(), gonk);
+    let client = Client::with(&folder, adapter.gonk.address);
+    let update = |number: u64, input: Value| {
+        adapter
+            .call()
+            .graphql(
+                "T3IssueUpdate",
+                json!({"id": format!("MYAPP-{number}"), "input": input}),
+            )
+            .send()
+    };
+    let succeeds = |reply: common::Reply| {
+        assert_eq!(
+            reply.body["data"]["issueUpdate"]["success"], true,
+            "{}",
+            reply.body
+        );
+    };
+    let read = |number: u64| -> Value {
+        let result = client
+            .issue(
+                Verb::Source,
+                &format!("urn:iki:ledger:my-app:item:{number}"),
+                &[("as", "application/json")],
+            )
+            .unwrap();
+        serde_json::from_slice(&result.bytes).unwrap()
+    };
+
+    // The menu offers only the viewer.
+    let team = data(&adapter, "T3Team", json!({ "key": "MYAPP" }));
+    let members = &team["teams"]["nodes"][0]["members"]["nodes"];
+    assert_eq!(members.as_array().unwrap().len(), 1, "{team}");
+    assert_eq!(members[0]["displayName"], "robin");
+
+    // Claimed from the menu, for the lease set, as this program's certificate.
+    succeeds(update(1, json!({ "assigneeId": members[0]["id"] })));
+    let claimed = read(1)["item"]["claim"].clone();
+    assert_eq!(claimed["holder"], "robin", "{claimed}");
+    assert_eq!(claimed["lease"], "PT2H", "{claimed}");
+    assert!(claimed["principal"].is_string(), "{claimed}");
+    // Claiming again renews it.
+    succeeds(update(1, json!({ "assigneeId": members[0]["id"] })));
+    assert_eq!(read(1)["item"]["claim"]["holder"], "robin");
+    // "Assigned to me" finds it.
+    let mine = data(
+        &adapter,
+        "T3Issues",
+        json!({
+            "first": 50, "after": null, "orderBy": "updatedAt",
+            "filter": {
+                "team": { "key": { "eq": "MYAPP" } },
+                "assignee": { "displayName": { "eq": "robin" } },
+            },
+        }),
+    );
+    let nodes = mine["issues"]["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 1, "{mine}");
+    assert_eq!(nodes[0]["identifier"], "MYAPP-1");
+    // Choosing nobody releases it.
+    succeeds(update(1, json!({ "assigneeId": null })));
+    assert!(read(1)["item"]["claim"].is_null());
+    // The state does the same.
+    succeeds(update(1, json!({ "stateId": "gonk-claimed" })));
+    assert_eq!(read(1)["item"]["claim"]["holder"], "robin");
+    succeeds(update(1, json!({ "stateId": "gonk-open" })));
+    assert!(read(1)["item"]["claim"].is_null());
+
+    // Somebody else's claim, under the viewer's own name, is neither taken nor released.
+    writer
+        .issue(
+            Verb::Sink,
+            "urn:iki:ledger:my-app:claim",
+            &[("item", "2"), ("content", "robin")],
+        )
+        .unwrap();
+    let theirs = read(2);
+    let refused = "This item is claimed by robin, so nothing was written. Only they can release \
+                   it, on gonk's page.";
+    assert_eq!(update(2, json!({ "assigneeId": null })).refusal(), refused);
+    assert_eq!(
+        update(2, json!({ "stateId": "gonk-open" })).refusal(),
+        refused
+    );
+    assert_eq!(
+        update(2, json!({ "stateId": "gonk-claimed" })).refusal(),
+        refused
+    );
+    assert_eq!(read(2)["item"], theirs["item"]);
+    // Nor can the grant itself release it, or file, edit or close.
+    for (verb, action, args) in [
+        (Verb::Delete, "claim", vec![("item", "2")]),
+        (Verb::Sink, "append", vec![("content", "Another item")]),
+        (Verb::Sink, "item:1", vec![("content", "Changed")]),
+        (Verb::Sink, "close", vec![("item", "1"), ("reason", "done")]),
+    ] {
+        let iri = format!("urn:iki:ledger:my-app:{action}");
+        let answer = client.issue(verb, &iri, &args);
+        assert!(
+            matches!(answer, Err(Error::Denied(_))),
+            "{action}: {answer:?}"
+        );
+    }
+    assert_eq!(read(2)["item"], theirs["item"]);
+}
