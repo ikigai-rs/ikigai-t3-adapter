@@ -269,7 +269,7 @@ another reason. A write is sent once. If its answer is lost, load the issue agai
 | Author | The name it was filed under, or the certificate it was filed with |
 
 "Assigned to me" is what `t3-adapter.viewer` has claimed, so set that to the name you claim items
-with. gonk does not say when an item was closed, so T3 is given no such date.
+with. When gonk supplies a closing date, T3 receives it as the completion date for an item closed as done, or the cancellation date for any other closing reason.
 
 **Some authors are not names.** What was filed over QUIC with a certificate, and with no author named,
 shows as `urn:iki:host:gonk:client:` and the 64 characters of that certificate's fingerprint. The

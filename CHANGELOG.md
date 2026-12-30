@@ -5,6 +5,8 @@ that carries it.
 
 ## Unreleased
 
+- T3 receives the closing date when gonk supplies one.
+
 - With a grant explicitly allowing it, T3 can close an item as done, duplicate or without work,
   and reopen it. The adapter checks the current claim and dispatcher hand-back, sends the item
   digest as a write guard, and reports an uncertain outcome if the answer is lost. Claims can still

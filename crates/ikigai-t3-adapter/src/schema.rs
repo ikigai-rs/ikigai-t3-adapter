@@ -596,13 +596,16 @@ impl Issue {
         DateTime(self.item.modified.clone())
     }
 
-    /// gonk's item does not say when it was closed.
     async fn completed_at(&self) -> Option<DateTime> {
-        None
+        (self.item.status == Status::Closed && self.item.closed_reason.as_deref() == Some("done"))
+            .then(|| self.item.closed_at.clone().map(DateTime))
+            .flatten()
     }
 
     async fn canceled_at(&self) -> Option<DateTime> {
-        None
+        (self.item.status == Status::Closed && self.item.closed_reason.as_deref() != Some("done"))
+            .then(|| self.item.closed_at.clone().map(DateTime))
+            .flatten()
     }
 
     async fn state(&self) -> WorkflowState {

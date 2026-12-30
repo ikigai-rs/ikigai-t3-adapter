@@ -52,6 +52,7 @@ What T3 Code receives, and shows as the detail of a failure, one sentence each:
 | A query whose values nest too deep, or are too many or too long | The query comes to more than 2000 values once its variables are written out. | `tests/program.rs`, exact |
 | A query the schema does not have | This adapter, for T3 Code v0.1.17 and v0.1.18, cannot answer this query: and the GraphQL library's own sentence, which names the field, such as Unknown field "favoriteColor" on type "User". | `tests/operations.rs`, exact for one; in part for a filter |
 | An unsupported change | Through T3, a gonk ledger takes comments and supported state changes only. Make this change on gonk's own page. | `tests/operations.rs`, exact |
+| A closing date | T3 receives the date supplied by gonk as completion for done, or cancellation for another closing reason. | `closing_dates_follow_the_closing_reason`; `each_workflow_state_is_the_one_the_item_is_in` covers absent dates |
 | Claimed, or Open on a claimed item | Claim or release this item on gonk's page, so nothing was written. | `refuses_states_that_cannot_be_changed_without_writing`, exact |
 | A close of somebody else's claim | This item is claimed by sam, so nothing was written. Release the claim on gonk's page first. | `refuses_states_that_cannot_be_changed_without_writing`, exact |
 | A close of an item awaiting its dispatcher | This item awaits its dispatcher, so nothing was written. Close it on gonk's page. | `refuses_states_that_cannot_be_changed_without_writing`, exact |

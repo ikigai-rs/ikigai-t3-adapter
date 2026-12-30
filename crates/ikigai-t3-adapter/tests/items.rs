@@ -1129,3 +1129,29 @@ fn a_request_is_not_waited_for_longer_because_it_reads_more() {
     );
     assert!(began.elapsed() < Duration::from_millis(1_400));
 }
+
+#[test]
+fn closing_dates_follow_the_closing_reason() {
+    let date = "2026-12-29T12:34:56Z";
+    let items = [Some("done"), Some("duplicate"), None]
+        .into_iter()
+        .enumerate()
+        .map(|(i, reason)| Item {
+            status: Status::Closed,
+            closed_reason: reason.map(str::to_string),
+            closed_at: Some(date.to_string()),
+            ..item(i as u64 + 1, "Closed")
+        })
+        .collect();
+    let adapter = Adapter::start(FakeGonk::holding(items));
+    let data = adapter.data("T3Issues", listing(json!({})));
+    for issue in data["issues"]["nodes"].as_array().unwrap() {
+        if issue["number"].as_f64() == Some(1.0) {
+            assert_eq!(issue["completedAt"], date);
+            assert!(issue["canceledAt"].is_null());
+        } else {
+            assert!(issue["completedAt"].is_null());
+            assert_eq!(issue["canceledAt"], date);
+        }
+    }
+}

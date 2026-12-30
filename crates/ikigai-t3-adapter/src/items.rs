@@ -62,6 +62,8 @@ pub struct Item {
     pub status: Status,
     pub closed_reason: Option<String>,
     #[serde(default)]
+    pub closed_at: Option<String>,
+    #[serde(default)]
     pub digest: Option<String>,
     #[serde(default)]
     pub awaiting: Option<String>,

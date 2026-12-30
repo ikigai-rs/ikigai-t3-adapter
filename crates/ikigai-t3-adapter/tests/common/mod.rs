@@ -77,6 +77,7 @@ pub fn item(number: u64, title: &str) -> Item {
         body: format!("The body of {title}."),
         status: Status::Open,
         closed_reason: None,
+        closed_at: None,
         digest: Some("test-digest".to_string()),
         awaiting: None,
         labels: Vec::new(),
