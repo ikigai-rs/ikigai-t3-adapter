@@ -27,8 +27,8 @@ If a new key is rejected too, it is the first or the last, and another key will 
 ## Status
 
 **It shows ledgers, their items and the comments on them.** It supports T3 Code `v0.1.17`
-and `v0.1.18`, which send the same queries. Its first release is
-[`v0.1.0`](https://github.com/ikigai-rs/ikigai-t3-adapter/releases/tag/v0.1.0).
+and `v0.1.18`, which send the same queries. Its newest release is on the
+[releases page](https://github.com/ikigai-rs/ikigai-t3-adapter/releases).
 
 On 2026-12-26 a person used it with T3 Code `v0.1.17`: T3 connected, the issue list loaded and items
 opened. On 2026-12-29 a person used it with T3 Code `v0.1.17` again, found that it worked, and saw a
