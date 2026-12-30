@@ -399,8 +399,12 @@ impl QuicGonk {
         doing: Doing,
     ) -> Result<Answered, GonkError> {
         let iri = Iri::parse(iri).map_err(|e| self.answered(&e))?;
+        let format = match doing {
+            Doing::Labels => "application/sparql-results+json",
+            _ => "application/json",
+        };
         let mut request = Request::new(Verb::Source, iri)
-            .with_arg("as", ArgRef::Inline(b"application/json".to_vec()));
+            .with_arg("as", ArgRef::Inline(format.as_bytes().to_vec()));
         for (name, value) in args {
             request = request.with_arg(name, ArgRef::Inline(value.into_bytes()));
         }
@@ -559,6 +563,7 @@ impl QuicGonk {
 #[derive(Debug, Clone, Copy)]
 enum Doing {
     Ledgers,
+    Labels,
     Items,
     Item,
 }
@@ -567,6 +572,7 @@ impl Doing {
     fn verb(self) -> &'static str {
         match self {
             Doing::Ledgers => "list its ledgers",
+            Doing::Labels => "list the labels",
             Doing::Items => "list these items",
             Doing::Item => "read this issue",
         }
@@ -576,7 +582,7 @@ impl Doing {
     fn narrower(self) -> &'static str {
         match self {
             Doing::Items => ", or choose a narrower filter",
-            Doing::Ledgers | Doing::Item => "",
+            Doing::Ledgers | Doing::Labels | Doing::Item => "",
         }
     }
 }
@@ -680,6 +686,48 @@ impl Inventory for QuicGonk {
 }
 
 impl Items for QuicGonk {
+    fn labels(&self, ledger: &str, limit: usize) -> Result<Vec<String>, GonkError> {
+        // A ledger read grant already includes its graph. Pass that graph separately:
+        // no ledger name or text from T3 is part of the query.
+        if !crate::codes::is_ledger_name(ledger) {
+            return Err(unreadable("gonk's list of labels", "invalid ledger name"));
+        }
+        let query = format!(
+            "PREFIX l: <https://ikigai-rs.dev/ns/ledger#> \
+             SELECT DISTINCT ?label WHERE {{ ?item a l:Item ; l:label ?label . }} \
+             ORDER BY ?label LIMIT {limit}"
+        );
+        let args = vec![
+            ("graph", format!("urn:iki:ledger:graph:{ledger}")),
+            ("query", query),
+        ];
+        let what = format!("gonk's list of labels in `{ledger}`");
+        let Answered::Json(json) =
+            self.source("urn:iki:store:graph-select".into(), args, Doing::Labels)?
+        else {
+            return Err(unreadable(&what, "the graph query was not found"));
+        };
+        // SPARQL Results JSON has no ledger document schema number.
+        let doc: serde_json::Value =
+            serde_json::from_slice(&json).map_err(|e| unreadable(&what, &reason(&e)))?;
+        let rows = doc["results"]["bindings"]
+            .as_array()
+            .filter(|rows| {
+                rows.len() <= limit && doc["head"]["vars"] == serde_json::json!(["label"])
+            })
+            .ok_or_else(|| unreadable(&what, "expected label bindings"))?;
+        rows.iter()
+            .map(|row| {
+                let label = &row["label"];
+                label["value"]
+                    .as_str()
+                    .filter(|_| label["type"] == "literal")
+                    .map(str::to_owned)
+                    .ok_or_else(|| unreadable(&what, "expected a label literal"))
+            })
+            .collect()
+    }
+
     fn page(&self, ask: &Ask) -> Result<Page, GonkError> {
         let what = format!("gonk's list of the items in `{}`", ask.ledger);
         let iri = format!("urn:iki:ledger:{}:items", ask.ledger);

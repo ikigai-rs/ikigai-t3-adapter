@@ -291,6 +291,9 @@ pub fn may_have_been_written(what: &str) -> String {
 
 /// The items of one ledger. The caller has checked that T3 is shown that ledger.
 pub trait Items: Send + Sync + 'static {
+    /// Distinct label names across open and closed items, in order, up to `limit`.
+    fn labels(&self, ledger: &str, limit: usize) -> Result<Vec<String>, GonkError>;
+
     fn page(&self, ask: &Ask) -> Result<Page, GonkError>;
 
     /// The whole item, with its text and every comment. `id` is its number or the last part of its

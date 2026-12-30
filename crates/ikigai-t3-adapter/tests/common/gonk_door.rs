@@ -263,8 +263,13 @@ impl Endpoint for Everything {
         }
         self.asked.fetch_add(1, Ordering::SeqCst);
         assert_eq!(call.request.verb, Verb::Source);
-        assert_eq!(call.inline_str("as").unwrap(), "application/json");
         let name = call.request.target.as_str();
+        let format = if name == "urn:iki:store:graph-select" {
+            "application/sparql-results+json"
+        } else {
+            "application/json"
+        };
+        assert_eq!(call.inline_str("as").unwrap(), format);
         let args = call.request.args.keys();
         let mut said: Vec<String> = args
             .map(|arg| format!("{arg}={}", call.inline_str(arg).unwrap()))

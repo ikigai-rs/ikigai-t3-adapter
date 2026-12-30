@@ -332,8 +332,9 @@ before those. T3's tool that lets an agent read an issue reads the newest 50 onl
 also finds item 12, if the other filters allow it, and puts it on the first page. T3 sorts what it is
 given by date, so it need not be at the top.
 
-**The labels T3 offers** are those on the 500 items that changed last, because gonk has no list of
-labels. In a larger ledger T3 says that there are more.
+**The labels T3 offers** come from all open and closed items in the selected ledger. T3 asks for
+up to 250 distinct names in alphabetical order and says when there are more. The adapter uses
+one read of `urn:iki:store:graph-select` on that ledger's graph, included in the usual read grant.
 
 **T3's pickers offer less than gonk has.** gonk has no list of people, so T3's assignee picker offers
 you alone, and choosing you claims the item. You can filter by "Assigned to me" and no one else. A label T3 was not offered cannot be picked either.
@@ -392,8 +393,8 @@ cost gonk the same the second time.
 | The connection lost during the answer | The connection to gonk at 127.0.0.1:1062 was lost before gonk could list these items. Try again in a moment. |
 | Any other | gonk at 127.0.0.1:1062 could not list these items. The log where `ikigai-t3-adapter serve` runs has gonk's reason. |
 
-For the list of ledgers the sentences say "list its ledgers", and for one issue "read this issue",
-without the narrower filter. A gonk that does not answer at all is said as before.
+For ledgers, labels and individual issues the sentences say "list its ledgers", "list the labels"
+and "read this issue", respectively, without the narrower filter. A gonk that does not answer at all is said as before.
 [ACCESSIBILITY.md](ACCESSIBILITY.md) lists every sentence this program says.
 
 ## When T3 changes

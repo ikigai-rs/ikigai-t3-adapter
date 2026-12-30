@@ -10,7 +10,7 @@ use common::generated::Generated;
 use common::{claimed_by, comments, item, Adapter, Asked, FakeGonk};
 use ikigai_t3_adapter::gonk::{GonkError, Team};
 use ikigai_t3_adapter::items::{Ask, Item, Sort, Status};
-use ikigai_t3_adapter::reads::{MAX_LABELED, MAX_READS_PER_REQUEST, MAX_REPLY};
+use ikigai_t3_adapter::reads::{MAX_READS_PER_REQUEST, MAX_REPLY};
 use serde_json::{json, Value};
 
 const CLOSED: [&str; 3] = ["completed", "canceled", "duplicate"];
@@ -894,11 +894,8 @@ fn a_team_has_the_labels_of_its_items_and_five_states() {
     );
     assert_eq!(team["templates"], json!({ "nodes": [] }));
     assert_eq!(data["issueLabels"], none);
-    let ask = Ask {
-        limit: MAX_LABELED,
-        ..everything()
-    };
-    assert_eq!(adapter.gonk.pages(), [ask]);
+    assert!(adapter.gonk.pages().is_empty());
+    assert_eq!(adapter.gonk.asked.load(Ordering::SeqCst), 2);
 }
 
 /// T3 says "More labels exist than are listed here." when the page has a next one.
@@ -918,7 +915,7 @@ fn a_label_list_that_was_cut_short_says_so() {
         (count, labels["pageInfo"]["hasNextPage"].as_bool().unwrap())
     };
     assert_eq!(more(500, 250), (250, false));
-    assert_eq!(more(501, 3), (3, true));
+    assert_eq!(more(5000, 3), (3, false));
     assert_eq!(more(300, 251), (250, true));
 }
 
