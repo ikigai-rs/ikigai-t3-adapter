@@ -1,12 +1,14 @@
 # Working in this repository
 
 `ikigai-t3-adapter` answers T3 Code's Linear queries from gonk's ledgers, on the user's machine, and
-writes nothing but a comment. These rules are for every agent and every person working here. `CLAUDE.md` is a link to
-this file.
+writes comments and guarded close or reopen operations. These rules are for every agent and every
+person working here. `CLAUDE.md` is a link to this file.
 
-- **The only write is a comment.** The `Gonk` trait has that one write, `Comments::comment`, and
-  gets no other. It sends `item` and `content` and nothing else, once, and never again. Every other
-  mutation answers the sentence that only comments are taken, and reaches gonk not at all.
+- **Writes are comments and guarded state changes.** Comments send only `item` and `content`.
+  Closing and reopening read the item immediately before the write, refuse another person's claim
+  and `awaiting=dispatcher`, and send `if_digest` with `item` and, for a close, `reason`. Each write
+  is sent once and never replayed. Claim, release, file, edit, and mixed-field updates are refused
+  without reaching gonk.
 - **One T3 release is supported**, named by `SUPPORTED_T3`. Its query file and generated types are
   copied under `crates/ikigai-t3-adapter/tests/t3/`. Read T3's source to settle a question about
   T3. Never run its code, and never open an issue, pull request or comment there.
@@ -32,7 +34,7 @@ this file.
   and `codes.toml` carry a `format` number for this.
 - **A code in `codes.toml` is never changed, removed or given to another ledger**, and a read of gonk
   that failed never writes the file.
-- **gonk is only read**, with the enrolled certificate and never through the owner's socket. After a
+- **gonk is read and written only with the enrolled certificate**, never through the owner's socket. After a
   change to `quic.rs`, `ledgers.rs` or `codes.rs`, run the real-gonk test by name:
   `cargo test --test real_gonk -- --ignored`. It needs a released `ikigai-gonk` on the `PATH`.
 - **No private copy of a standard.** Digests, base32, constant-time comparison, dates and header

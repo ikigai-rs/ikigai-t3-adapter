@@ -390,7 +390,7 @@ fn t3_comments_with_the_comment_grant_and_can_do_nothing_else() {
     let reply = adapter.call().graphql("T3IssueUpdate", update).send();
     assert_eq!(
         reply.refusal(),
-        "This program does not have the right to close or reopen items in `my-app`, so nothing was written. See Allow closing and reopening in the README."
+        "This program does not have the right to close or reopen items in `my-app`, so nothing was written; see Allow closing and reopening in the README."
     );
     assert_eq!(as_adapter().items("my-app"), after);
 }
@@ -468,6 +468,16 @@ fn close_with_an_old_digest_releases_a_new_claim() {
     let after = read();
     assert_eq!(after["item"]["status"], "closed");
     assert!(after["item"]["claim"].is_null());
+    assert!(
+        after["item"]["comments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|comment| comment["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("other"))),
+        "{after}"
+    );
 
     // Neither scope on its own can reopen either.
     let closed_digest = after["item"]["digest"].as_str().unwrap();
@@ -548,6 +558,51 @@ fn t3_closes_and_reopens_with_the_close_grant() {
             .unwrap();
         serde_json::from_slice(&result.bytes).unwrap()
     };
+    writer
+        .issue(
+            Verb::Sink,
+            "urn:iki:ledger:my-app:claim",
+            &[("item", "1"), ("content", "another worker")],
+        )
+        .unwrap();
+    let before = read();
+    assert_eq!(update("gonk-done").refusal(), "This item is claimed by another worker, so nothing was written. Release the claim on gonk's page first.");
+    assert_eq!(read()["item"], before["item"]);
+    writer
+        .issue(
+            Verb::Sink,
+            "urn:iki:ledger:my-app:comment",
+            &[
+                ("item", "1"),
+                ("content", "Handed back"),
+                ("handback", "true"),
+            ],
+        )
+        .unwrap();
+    writer
+        .issue(
+            Verb::Delete,
+            "urn:iki:ledger:my-app:claim",
+            &[("item", "1")],
+        )
+        .unwrap();
+    let handed_back = read();
+    assert_eq!(handed_back["item"]["awaiting"], "dispatcher");
+    assert_eq!(
+        update("gonk-done").refusal(),
+        "This item awaits its dispatcher, so nothing was written. Close it on gonk's page."
+    );
+    assert_eq!(read()["item"], handed_back["item"]);
+    writer
+        .issue(
+            Verb::Sink,
+            "urn:iki:ledger:my-app:close",
+            &[("item", "1"), ("reason", "done")],
+        )
+        .unwrap();
+    writer
+        .issue(Verb::Sink, "urn:iki:ledger:my-app:reopen", &[("item", "1")])
+        .unwrap();
     for (state, reason) in [
         ("gonk-done", "done"),
         ("gonk-duplicate", "duplicate"),

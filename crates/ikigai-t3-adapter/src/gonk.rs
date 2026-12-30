@@ -1,4 +1,4 @@
-//! What the adapter reads from gonk, and the one thing it writes, as traits, so the door and the
+//! What the adapter reads and writes through gonk, as traits, so the door and the
 //! schema are tested without one.
 
 use crate::items::{Ask, Item, Page};
@@ -46,11 +46,8 @@ impl GonkError {
     }
 }
 
-/// The reads the adapter makes, and its one write. A call may block; the schema makes it off the
-/// async workers, a few at a time, and stops waiting for one that takes too long.
-///
-/// The only write is a comment, in [`Comments`]. Nothing here claims, closes, files or edits, and
-/// no other write is added.
+/// The reads and writes the adapter makes. Calls may block; the schema makes them off the async
+/// workers, a few at a time, and stops waiting for one that takes too long.
 pub trait Gonk: Items + Comments + GonkState {
     /// Every ledger T3 is shown, in any order.
     fn teams(&self) -> Result<Vec<Team>, GonkError>;
@@ -133,7 +130,7 @@ pub trait GonkState: Send + Sync + 'static {
     ) -> Result<(), Unwritten>;
 }
 
-/// The one write: a comment on an item.
+/// A comment on an item.
 pub trait Comments: Send + Sync + 'static {
     /// Writes `text`, exactly as it is, as a comment on the item whose IRI is `item`, in `ledger`.
     /// The caller has checked that T3 is shown the item. It is sent once at most, and never again.

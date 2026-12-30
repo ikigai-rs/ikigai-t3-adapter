@@ -298,6 +298,11 @@ impl Asked {
                 "One request writes at most once, so nothing more was written.",
             )));
         }
+        if self.reads.fetch_add(1, Ordering::Relaxed) >= MAX_READS_PER_REQUEST {
+            return Err(Unwritten::NotSent(GonkError::new(format!(
+                "This query needs more than {MAX_READS_PER_REQUEST} reads of gonk, the most this adapter makes for one."
+            ))));
+        }
         let begun = Arc::new(Mutex::new(Begun::Waiting));
         let writing = {
             let begun = Arc::clone(&begun);
@@ -542,5 +547,58 @@ impl Extension for Charge {
             asked.charge(text.len()).map_err(failed)?;
         }
         Ok(value)
+    }
+}
+
+#[cfg(test)]
+mod state_tests {
+    use super::*;
+    use crate::gonk::{Comments, GonkState, Items};
+
+    struct Never;
+    impl Items for Never {
+        fn page(&self, _: &Ask) -> Result<Page, GonkError> {
+            unreachable!()
+        }
+        fn item(&self, _: &str, _: &str) -> Result<Option<Item>, GonkError> {
+            unreachable!()
+        }
+    }
+    impl Comments for Never {
+        fn comment(&self, _: &str, _: &str, _: &str) -> Result<(), Unwritten> {
+            unreachable!()
+        }
+    }
+    impl GonkState for Never {
+        fn set_state(&self, _: &str, _: &str, _: State, _: &str) -> Result<(), Unwritten> {
+            panic!("a timed-out write must not start")
+        }
+    }
+    impl Gonk for Never {
+        fn teams(&self) -> Result<Vec<Team>, GonkError> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn a_state_write_waiting_for_a_place_is_not_sent() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let reads = Reads::new(Arc::new(Never), Duration::from_millis(20));
+            let _all = Arc::clone(&reads.places)
+                .acquire_many_owned(MAX_READS as u32)
+                .await
+                .unwrap();
+            let asked = Asked::now(Some("T3IssueUpdate".to_string()));
+            let answer = asked
+                .set_state(&reads, "my-app", "item", State::Done, "robin")
+                .await;
+            assert_eq!(
+                answer,
+                Err(Unwritten::NotSent(GonkError::new(
+                    "gonk had no place for the state change in time. Try again in a moment."
+                )))
+            );
+        });
     }
 }

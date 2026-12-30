@@ -1,6 +1,6 @@
 [package]
 name = "ikigai-t3-adapter"
-description = "Shows gonk ledgers in T3 Code's Issues panel, where the only change is a comment, by answering T3's Linear queries on this machine."
+description = "Shows gonk ledgers in T3 Code's Issues panel, where changes are comments and guarded state updates, by answering T3's Linear queries on this machine."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

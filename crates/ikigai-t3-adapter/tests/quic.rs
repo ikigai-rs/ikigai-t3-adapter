@@ -707,17 +707,18 @@ fn state_write_outcomes_never_retry() {
         let result = scene.gonk.set_state("my-app", id, State::Done, "robin");
         assert_eq!(result.unwrap_err().error().said, expected);
     };
-    test(Write::Refuses(|| Error::Denied("no grant".into())), "This program does not have the right to close or reopen items in `my-app`, so nothing was written. See Allow closing and reopening in the README.");
+    test(Write::Refuses(|| Error::Denied("no grant".into())), "This program does not have the right to close or reopen items in `my-app`, so nothing was written; see Allow closing and reopening in the README.");
     test(
         Write::Refuses(|| Error::Conflict("expected digest changed".into())),
-        "The item changed, so nothing was written. Load the issue again.",
+        "The item changed, so nothing was written; load the issue again.",
     );
     test(
         Write::Refuses(|| Error::Conflict("close condition is not met".into())),
-        "The item's close condition did not hold, so nothing was written. Check it on gonk's page.",
+        "The item's close condition did not hold, so nothing was written; check it on gonk's page.",
     );
+    test(Write::Refuses(|| Error::Conflict("another reason".into())), "gonk refused the state change, so nothing was written. Check the adapter's log for its reason.");
     test(Write::Silence(Duration::from_secs(2)), "The state change was sent and may have been written. Load the issue again before trying again.");
-    assert_eq!(scene.door.written().len(), 4);
+    assert_eq!(scene.door.written().len(), 5);
 }
 
 #[test]
@@ -755,4 +756,25 @@ fn a_change_between_read_and_write_refuses_the_old_digest() {
     );
     assert_eq!(scene.door.written().len(), 1);
     assert!(scene.door.written()[0].contains(&format!("if_digest=sha256:{}", "a".repeat(64))));
+}
+
+#[test]
+fn reopen_sends_only_item_and_the_read_digest() {
+    let mut closed = guarded_item();
+    closed["item"]["status"] = json!("closed");
+    closed["item"]["closed_reason"] = json!("done");
+    let scene = scene(Answer::Text(closed.to_string()));
+    let id = "urn:iki:ledger:my-app:item:01test12";
+    assert_eq!(
+        scene.gonk.set_state("my-app", id, State::Open, "robin"),
+        Ok(())
+    );
+    assert_eq!(
+        written(&scene.door),
+        vec![vec![
+            "urn:iki:ledger:my-app:reopen".to_string(),
+            format!("if_digest=sha256:{}", "a".repeat(64)),
+            format!("item={id}")
+        ]]
+    );
 }

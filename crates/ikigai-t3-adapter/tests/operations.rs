@@ -18,8 +18,7 @@ use ikigai_t3_adapter::operations::{MUTATIONS, QUERIES};
 use ikigai_t3_adapter::reads::MAX_READS;
 use serde_json::{json, Value};
 
-const ONLY_COMMENTS: &str = "Through T3, a gonk ledger takes comments and no other change. Make \
-                             this change on gonk's own page.";
+const ONLY_COMMENTS: &str = "Through T3, a gonk ledger takes comments and supported state changes only. Make this change on gonk's own page.";
 
 /// Variables as T3's `LinearIssueTracker.ts` builds them, with every field it can send.
 fn variables(operation: &str) -> Value {
@@ -703,4 +702,69 @@ fn only_the_certificate_principal_or_legacy_viewer_is_our_claim() {
     }
     assert_eq!(state(&adapter, "gonk-done").refusal(), "This item is claimed by robin, so nothing was written. Release the claim on gonk's page first.");
     assert!(adapter.gonk.written().is_empty());
+}
+
+#[test]
+fn state_change_missing_or_unreadable_item_is_not_sent() {
+    let adapter = twelve();
+    let reply = adapter
+        .call()
+        .graphql(
+            "T3IssueUpdate",
+            json!({"id": "MYAPP-99", "input": {"stateId": "gonk-done"}}),
+        )
+        .send();
+    assert_eq!(
+        reply.refusal(),
+        "The issue `MYAPP-99` was not found in the ledgers T3 is shown, so nothing was written."
+    );
+    assert!(adapter.gonk.written().is_empty());
+    let mut gonk = FakeGonk::holding(vec![common::item(12, "Twelve")]);
+    gonk.fails = Some(GonkError::new("gonk is not running."));
+    let adapter = Adapter::start(gonk);
+    assert_eq!(
+        state(&adapter, "gonk-done").refusal(),
+        "gonk is not running. The state change was not sent, so nothing was written."
+    );
+    assert!(adapter.gonk.written().is_empty());
+}
+
+#[test]
+fn one_request_makes_at_most_one_state_write() {
+    let adapter = twelve();
+    let query = format!("mutation T3IssueUpdate {{ a:issueUpdate(id:\"{TWELVE}\",input:{{stateId:\"gonk-done\"}}){{success}} b:issueUpdate(id:\"{TWELVE}\",input:{{stateId:\"gonk-done\"}}){{success}} }}");
+    let reply = adapter.call().query(&query).send();
+    assert_eq!(
+        reply.refusal(),
+        "One request writes at most once, so nothing more was written."
+    );
+    assert_eq!(adapter.gonk.written().len(), 1);
+}
+
+#[test]
+fn a_state_write_that_times_out_may_have_been_written() {
+    let mut gonk = FakeGonk::holding(vec![common::item(12, "Twelve")]);
+    gonk.patience = Duration::from_secs(1);
+    let adapter = Adapter::start(gonk);
+    let held = adapter.gonk.writes.lock().unwrap();
+    let call = adapter.call();
+    let sending = std::thread::spawn(move || {
+        call.graphql(
+            "T3IssueUpdate",
+            json!({"id":"MYAPP-12", "input":{"stateId":"gonk-done"}}),
+        )
+        .send()
+    });
+    std::thread::sleep(Duration::from_millis(1500));
+    drop(held);
+    let reply = sending.join().unwrap();
+    assert_eq!(
+        reply.refusal(),
+        "The state change may have been written. Load the issue again before trying again."
+    );
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while adapter.gonk.written().is_empty() && Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    assert_eq!(adapter.gonk.written().len(), 1);
 }

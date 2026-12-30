@@ -1,8 +1,7 @@
 //! The connection to gonk: QUIC, with a client certificate that gonk enrolled for this program.
 //!
-//! gonk decides what the certificate may read, and whether it may comment. This program never uses
-//! the owner's socket, which would carry the owner's whole authority, and it asks for nothing but
-//! reads and comments.
+//! gonk decides what the certificate may read and whether it may comment or change state. This
+//! program never uses the owner's socket, which would carry the owner's whole authority.
 
 use std::fmt::Display;
 use std::io::{ErrorKind, Read};
@@ -315,9 +314,9 @@ impl QuicGonk {
     fn state_unwritten(&self, e: &Error, ledger: &str) -> Unwritten {
         let words = Some(e.to_string());
         let said = match e {
-            Error::Denied(_) => format!("This program does not have the right to close or reopen items in `{ledger}`, so nothing was written. See Allow closing and reopening in the README."),
-            Error::Conflict(message) if message.contains("expected digest") => "The item changed, so nothing was written. Load the issue again.".to_string(),
-            Error::Conflict(message) if message.contains("close condition") => "The item's close condition did not hold, so nothing was written. Check it on gonk's page.".to_string(),
+            Error::Denied(_) => format!("This program does not have the right to close or reopen items in `{ledger}`, so nothing was written; see Allow closing and reopening in the README."),
+            Error::Conflict(message) if message.contains("expected digest") => "The item changed, so nothing was written; load the issue again.".to_string(),
+            Error::Conflict(message) if message.contains("close condition") => "The item's close condition did not hold, so nothing was written; check it on gonk's page.".to_string(),
             Error::Conflict(_) => "gonk refused the state change, so nothing was written. Check the adapter's log for its reason.".to_string(),
             Error::NotFound(_) | Error::Gone(_) => "gonk has no such issue now, so nothing was written. Load the issue again.".to_string(),
             Error::MissingArgument(_) | Error::InvalidArgument { .. } | Error::Unresolved(_) | Error::Unsupported { .. } | Error::DepthExceeded { .. } | Error::Refused(_) | Error::RetryAfter { .. } => "gonk refused the state change, so nothing was written. Check the adapter's log for its reason.".to_string(),
@@ -326,7 +325,7 @@ impl QuicGonk {
         Unwritten::Refused(GonkError { said, gonk: words })
     }
 
-    /// This is the only place a read of gonk is made. [`write`](Self::write) makes the one write.
+    /// Reads a resource over an established connection.
     fn ask(
         &self,
         connection: &QuicResolver,

@@ -23,10 +23,10 @@ use crate::reads::ONE_COMMENT;
 use crate::reads::{About, Asked, Charge, Reads, FIELD, PATIENCE};
 use crate::text::brief;
 
-/// Answers every mutation but a comment.
-pub const ONLY_COMMENTS: &str =
-    "Through T3, a gonk ledger takes comments and no other change. Make this change on gonk's own \
-     page.";
+/// Answers a mutation this adapter does not support.
+pub const UNSUPPORTED_CHANGE: &str =
+    "Through T3, a gonk ledger takes comments and supported state changes only. Make this change \
+     on gonk's own page.";
 
 /// Answers a comment with no text in it.
 pub const EMPTY_COMMENT: &str =
@@ -81,8 +81,8 @@ pub fn schema_with_patience(gonk: Arc<dyn Gonk>, site: Site, patience: Duration)
         .finish()
 }
 
-fn only_comments<T>() -> Result<T> {
-    Err(Error::new(ONLY_COMMENTS))
+fn unsupported_change<T>() -> Result<T> {
+    Err(Error::new(UNSUPPORTED_CHANGE))
 }
 
 fn said(why: GonkError) -> Error {
@@ -339,7 +339,7 @@ pub struct Mutation;
 impl Mutation {
     async fn issue_create(&self, input: IssueCreateInput) -> Result<IssuePayload> {
         let _ = input;
-        only_comments()
+        unsupported_change()
     }
 
     async fn issue_update(
@@ -353,7 +353,7 @@ impl Mutation {
             || !input.label_ids.is_undefined()
             || !input.assignee_id.is_undefined()
         {
-            return only_comments();
+            return unsupported_change();
         }
         let state = match input.state_id.as_deref() {
             Some("gonk-open") => State::Open,
@@ -361,7 +361,7 @@ impl Mutation {
             Some("gonk-done") => State::Done,
             Some("gonk-duplicate") => State::Duplicate,
             Some("gonk-dropped") => State::Wontfix,
-            _ => return only_comments(),
+            _ => return unsupported_change(),
         };
         if state == State::Claimed {
             return Err(Error::new(
@@ -406,7 +406,7 @@ impl Mutation {
         }
     }
 
-    /// The one write. The text is sent as it came, and only to an issue T3 is shown.
+    /// The text is sent as it came, and only to an issue T3 is shown.
     async fn comment_create(
         &self,
         ctx: &Context<'_>,
@@ -438,12 +438,12 @@ impl Mutation {
 
     async fn reaction_create(&self, input: ReactionCreateInput) -> Result<ReactionPayload> {
         let _ = input;
-        only_comments()
+        unsupported_change()
     }
 
     async fn reaction_delete(&self, id: String) -> Result<DeletePayload> {
         let _ = id;
-        only_comments()
+        unsupported_change()
     }
 }
 
