@@ -5,6 +5,21 @@ that carries it.
 
 ## Unreleased
 
+- With a grant explicitly allowing it, T3 can claim an item for `t3-adapter.viewer`, from the
+  assignee menu or the state Claimed, and release it, by choosing nobody or the state Open.
+  Claiming again renews the claim. The menu offers only the viewer. Somebody else's claim, even
+  under the viewer's name from another certificate, is refused with a sentence that names the
+  holder, before anything is sent. A release names the holder it read, so a claim that changed
+  hands meanwhile is not dropped. Nothing is sent with `takeover` or `early`. See "Allow claiming
+  and releasing" in the README.
+- New setting `t3-adapter.claim-lease`, 7 days unless set: how long a claim from T3 lasts. An
+  expired lease does not free the item; gonk shows it as expired. Nothing persisted changes, and an
+  existing grant does exactly what it did.
+- Certificates are shown by names people can read: this program's own as `t3-adapter.viewer`, and
+  any other as `client` and the first 12 characters of its fingerprint, in authors, assignees and
+  comment authors. The whole IRI stays in the id.
+- The README's "What the key allows" says again what a copied key cannot do.
+
 - T3 receives the closing date when gonk supplies one.
 
 - With a grant explicitly allowing it, T3 can close an item as done, duplicate or without work,

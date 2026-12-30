@@ -905,9 +905,15 @@ fn gonks_refusal_of_a_claim_is_a_sentence_a_person_can_act_on() {
         "This item is offered to somebody waiting for it, so nothing was written. Its page on \
          gonk says until when.",
     );
+    test(
+        Write::Refuses(|| {
+            Error::Conflict("my-app#12 is closed: closed work is held by nobody".into())
+        }),
+        "This item was closed, so nothing was written. Load the issue again.",
+    );
     // Nothing is sent a second time, and never with `takeover` or `early`.
     let sent = written(&scene.door);
-    assert_eq!(sent.len(), 3);
+    assert_eq!(sent.len(), 4);
     for write in sent {
         assert!(
             write

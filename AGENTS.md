@@ -1,14 +1,19 @@
 # Working in this repository
 
 `ikigai-t3-adapter` answers T3 Code's Linear queries from gonk's ledgers, on the user's machine, and
-writes comments and guarded close or reopen operations. These rules are for every agent and every
+writes comments, guarded close or reopen operations, and claims and releases of its own claims. These rules are for every agent and every
 person working here. `CLAUDE.md` is a link to this file.
 
 - **Writes are comments and guarded state changes.** Comments send only `item` and `content`.
   Closing and reopening read the item immediately before the write, refuse another person's claim
   and `awaiting=dispatcher`, and send `if_digest` with `item` and, for a close, `reason`. Each write
-  is sent once and never replayed. Claim, release, file, edit, and mixed-field updates are refused
-  without reaching gonk.
+  is sent once and never replayed. A claim (`assigneeId` set to the viewer, or "Claimed") and a
+  release (`assigneeId: null`, or "Open" on a claimed item) go through the same read and
+  `set_state`: only a claim this program's certificate recorded, or one with no principal held by
+  `t3-adapter.viewer`, is renewed or released; another person's claim is refused by name before
+  the write. A claim sends `item`, `content` (the viewer) and `lease`; a release is the Delete with
+  `item` and `from`. Never `takeover` or `early`. File, edit, an assignee other than the viewer,
+  and mixed-field updates are refused without reaching gonk.
 - **One T3 release is supported**, named by `SUPPORTED_T3`. Its query file and generated types are
   copied under `crates/ikigai-t3-adapter/tests/t3/`. Read T3's source to settle a question about
   T3. Never run its code, and never open an issue, pull request or comment there.

@@ -53,7 +53,16 @@ What T3 Code receives, and shows as the detail of a failure, one sentence each:
 | A query the schema does not have | This adapter, for T3 Code v0.1.17 and v0.1.18, cannot answer this query: and the GraphQL library's own sentence, which names the field, such as Unknown field "favoriteColor" on type "User". | `tests/operations.rs`, exact for one; in part for a filter |
 | An unsupported change | Through T3, a gonk ledger takes comments and supported state changes only. Make this change on gonk's own page. | `tests/operations.rs`, exact |
 | A closing date | T3 receives the date supplied by gonk as completion for done, or cancellation for another closing reason. | `closing_dates_follow_the_closing_reason`; `each_workflow_state_is_the_one_the_item_is_in` covers absent dates |
-| Claimed, or Open on a claimed item | Claim or release this item on gonk's page, so nothing was written. | `refuses_states_that_cannot_be_changed_without_writing`, exact |
+| A claim or a release of somebody else's claim, from the menu or the state | This item is claimed by sam, so nothing was written. Only they can release it, on gonk's page. | `another_persons_claim_is_never_taken_or_released`, exact; `t3_claims_renews_and_releases_its_own_claims_with_the_smallest_grant`, exact |
+| A claim of an item awaiting its dispatcher | This item awaits its dispatcher, so nothing was written. Claim it on gonk's page. | `a_claim_is_refused_where_a_close_would_be`, exact |
+| A claim of a closed item | A closed item cannot be claimed, so nothing was written. Reopen it first. | `a_claim_is_refused_where_a_close_would_be`, exact |
+| Somebody other than the viewer chosen as assignee | Only robin can be assigned, which claims the item on gonk, so nothing was written. | `a_claim_is_refused_where_a_close_would_be`, exact |
+| A claim grant missing | This program does not have the right to claim or release items in `my-app`, so nothing was written; see Allow claiming and releasing in the README. | `gonks_refusal_of_a_claim_is_a_sentence_a_person_can_act_on`, exact |
+| A claim of an item that is not ready | This item is not ready to be claimed, so nothing was written. Its page on gonk says what it waits for. | `gonks_refusal_of_a_claim_is_a_sentence_a_person_can_act_on`, exact |
+| A claim of an item offered to a waiter | This item is offered to somebody waiting for it, so nothing was written. Its page on gonk says until when. | `gonks_refusal_of_a_claim_is_a_sentence_a_person_can_act_on`, exact |
+| A claim of an item closed meanwhile | This item was closed, so nothing was written. Load the issue again. | `gonks_refusal_of_a_claim_is_a_sentence_a_person_can_act_on`, exact |
+| A claim or release whose claim changed hands meanwhile | The claim changed hands, so nothing was written. Load the issue again to see who holds it. | `a_release_raced_by_a_new_holder_does_not_drop_the_new_claim`, exact |
+| A certificate's name, as author, assignee or comment author | This program's own is `t3-adapter.viewer`, such as robin; another is `client` and the first 12 characters of its fingerprint, such as client fedcba987654. | `certificates_are_shown_by_names_people_can_read_and_keep_their_ids`, exact; `t3_claims_renews_and_releases_its_own_claims_with_the_smallest_grant`, in part |
 | A close of somebody else's claim | This item is claimed by sam, so nothing was written. Release the claim on gonk's page first. | `refuses_states_that_cannot_be_changed_without_writing`, exact |
 | A close of an item awaiting its dispatcher | This item awaits its dispatcher, so nothing was written. Close it on gonk's page. | `refuses_states_that_cannot_be_changed_without_writing`, exact |
 | A closed item moved to another closed state | Reopen the item first, so nothing was written. | `refuses_states_that_cannot_be_changed_without_writing`, exact |
@@ -139,7 +148,8 @@ What the terminal shows, all of it on standard error except the key, `--help` an
 | A private key others can open | Other people on this machine can open the private key /home/robin/.config/ikigai/t3-adapter/gonk/client.key. Make it yours alone with `chmod 600`. | `tests/quic.rs`, exact |
 | Certificates that do not fit together | The certificate in one folder cannot be used with gonk's in another file, and the reason | `tests/quic.rs`, exact except the reason |
 | A new key, and what to do with it | This is the only time the key is shown. Paste it into T3's Linear key field. | `tests/program.rs`, in part |
-| A setting that is refused | `t3-adapter.bind` is not a setting of this program, which reads t3-adapter.port, t3-adapter.viewer, t3-adapter.gonk, t3-adapter.cert-dir, t3-adapter.server-cert and t3-adapter.gonk-page. | `tests/program.rs` and `src/config.rs`, in part |
+| A setting that is refused | `t3-adapter.bind` is not a setting of this program, which reads t3-adapter.port, t3-adapter.viewer, t3-adapter.gonk, t3-adapter.gonk-page, t3-adapter.cert-dir, t3-adapter.server-cert and t3-adapter.claim-lease. It always listens on 127.0.0.1, and no setting changes that. | `tests/program.rs`, exact |
+| A claim lease that cannot be read | `t3-adapter.claim-lease` must be a length of time in quotes from a minute to ten years, such as "7d" or "36h". | `a_claim_lasts_as_long_as_set`, in part |
 | A command that is not known, with the usage text | `start` is not a command. Shows gonk ledgers in T3 Code's Issues panel, with comments and guarded state changes. | `tests/program.rs`, exact |
 | A port that could not be opened | 127.0.0.1:1071 could not be opened, and the system's reason | `tests/program.rs`, in part |
 | A setting written another way | `[t3-adapter]` is not written as this program reads its settings. Write each on a line of its own, such as `t3-adapter.port = 1071`. | `src/config.rs`, exact |
@@ -263,6 +273,11 @@ read.
   cannot tell whether comments are allowed. The 413 sentence says a comment must fit in it.
 - 2026-12-29, second round: sentences for close and reopen, their claim and dispatcher guards,
   grant and digest refusals, and writes whose outcome is unknown.
+- 2026-12-30: sentences for claiming and releasing from T3: another person's claim named and
+  refused, an item awaiting its dispatcher or closed, an assignee other than the viewer, a claim
+  grant missing, gonk's refusals of an item that is not ready or is offered, and a claim that
+  changed hands. Certificates are named `client` and 12 characters, or the viewer. The setting
+  `t3-adapter.claim-lease`, and the refused-setting sentence that lists it.
 - 2026-12-28, second round: `scripts/t3-check` looks for the read of the setting outside comments and
   says when it does not find the one it knows; T3's lines lose their control characters. The line for
   an operation in a new form says it is refused if it is not valid.
