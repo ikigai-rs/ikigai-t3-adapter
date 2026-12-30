@@ -1048,9 +1048,18 @@ fn one_request_makes_three_reads_at_most() {
         "query T3Team{teams(first:250){nodes{...F}}} fragment F on Team{labels(first:1){nodes{id}}}"
             .to_string(),
     ] {
-        let (reply, reads) = asked(&query);
+        let before = adapter.gonk.asked.load(Ordering::SeqCst);
+        let reply = adapter.call().query(&query).send();
         assert_eq!(reply.refusal(), too_many);
-        assert_eq!(reads, MAX_READS_PER_REQUEST);
+        // The refusal can come before the fake has counted the last read it was given, which
+        // runs on a thread of its own: wait for it, with a limit, then make sure no more came.
+        let reads = || adapter.gonk.asked.load(Ordering::SeqCst) - before;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while reads() < MAX_READS_PER_REQUEST && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(reads(), MAX_READS_PER_REQUEST);
     }
     // The same read under twenty names is one.
     let same = many(|_| {
