@@ -1163,3 +1163,49 @@ fn closing_dates_follow_the_closing_reason() {
         }
     }
 }
+
+#[test]
+fn certificates_are_shown_by_names_people_can_read_and_keep_their_ids() {
+    let other = format!(
+        "urn:iki:host:gonk:client:{}",
+        "fedcba987654".repeat(5) + "3210"
+    );
+    let mut said = comments(2);
+    said[0].author = Some(common::PRINCIPAL.to_string());
+    said[1].author = Some(other.clone());
+    let filed = Item {
+        author: Some(other.clone()),
+        claim: claimed_by(&other),
+        comments: said,
+        ..item(12, "Filed by a client")
+    };
+    let ours = Item {
+        author: Some(common::PRINCIPAL.to_string()),
+        ..item(13, "Filed by this program")
+    };
+    let lookalike = Item {
+        author: Some("urn:iki:host:gonk:client:not-a-fingerprint".to_string()),
+        ..item(14, "Filed under a name")
+    };
+    let adapter = Adapter::start(FakeGonk::holding(vec![filed, ours, lookalike]));
+    let user = |id: &str, name: &str| {
+        json!({
+            "id": format!("author:{id}"), "name": name, "displayName": name, "email": "",
+            "avatarUrl": null,
+        })
+    };
+    let client = user(&other, "client fedcba987654");
+    let robin = user(common::PRINCIPAL, "robin");
+    let twelve = adapter.data("T3Issue", json!({ "id": "MYAPP-12", "comments": 50 }));
+    assert_eq!(twelve["issue"]["creator"], client);
+    assert_eq!(twelve["issue"]["assignee"], client);
+    let said = &twelve["issue"]["comments"]["nodes"];
+    assert_eq!(said[0]["user"], robin);
+    assert_eq!(said[1]["user"], client);
+    let thirteen = adapter.data("T3Issue", json!({ "id": "MYAPP-13", "comments": 50 }));
+    assert_eq!(thirteen["issue"]["creator"], robin);
+    // A name that only looks like a certificate's is shown as it was written.
+    let fourteen = adapter.data("T3Issue", json!({ "id": "MYAPP-14", "comments": 1 }));
+    let lookalike = "urn:iki:host:gonk:client:not-a-fingerprint";
+    assert_eq!(fourteen["issue"]["creator"], user(lookalike, lookalike));
+}

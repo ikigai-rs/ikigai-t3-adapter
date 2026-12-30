@@ -477,6 +477,31 @@ impl User {
             avatar_url: None,
         }
     }
+
+    /// A person or a certificate as gonk recorded it, under a name a person can read. This
+    /// program's own certificate is the viewer, and another is `client` and the first 12
+    /// characters of its fingerprint, which `ikigai-gonk client list` shows. The `id` keeps the
+    /// whole IRI, so two certificates are never one person.
+    pub fn shown(recorded: &str, site: &Site) -> User {
+        let shown = if recorded == site.principal {
+            site.viewer.clone()
+        } else {
+            match recorded.strip_prefix(crate::quic::PRINCIPAL) {
+                Some(fingerprint)
+                    if fingerprint.len() == 64
+                        && fingerprint.bytes().all(|b| b.is_ascii_hexdigit()) =>
+                {
+                    format!("client {}", &fingerprint[..12])
+                }
+                _ => recorded.to_string(),
+            }
+        };
+        User {
+            display_name: shown.clone(),
+            name: shown,
+            ..User::named(recorded)
+        }
+    }
 }
 
 #[derive(SimpleObject)]
@@ -625,8 +650,9 @@ impl Issue {
         Team(self.team.clone())
     }
 
-    async fn creator(&self) -> Option<User> {
-        self.item.author.as_deref().map(User::named)
+    async fn creator(&self, ctx: &Context<'_>) -> Result<Option<User>> {
+        let site = ctx.data::<Site>()?;
+        Ok(self.item.author.as_deref().map(|a| User::shown(a, site)))
     }
 
     async fn bot_actor(&self) -> Option<ActorBot> {
@@ -634,9 +660,10 @@ impl Issue {
     }
 
     /// Whoever has claimed the item.
-    async fn assignee(&self) -> Option<User> {
+    async fn assignee(&self, ctx: &Context<'_>) -> Result<Option<User>> {
         let claim = self.item.claim.as_ref();
-        claim.map(|claim| User::named(&claim.holder))
+        let site = ctx.data::<Site>()?;
+        Ok(claim.map(|claim| User::shown(&claim.holder, site)))
     }
 
     async fn reactions(&self) -> Vec<Reaction> {
@@ -762,8 +789,13 @@ impl Comment {
         Ok(format!("{}#{}", self.issue.page(ctx)?, self.comment().id))
     }
 
-    async fn user(&self) -> Option<User> {
-        self.comment().author.as_deref().map(User::named)
+    async fn user(&self, ctx: &Context<'_>) -> Result<Option<User>> {
+        let site = ctx.data::<Site>()?;
+        Ok(self
+            .comment()
+            .author
+            .as_deref()
+            .map(|a| User::shown(a, site)))
     }
 
     async fn bot_actor(&self) -> Option<ActorBot> {

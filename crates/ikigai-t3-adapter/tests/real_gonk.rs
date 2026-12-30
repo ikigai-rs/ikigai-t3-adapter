@@ -741,6 +741,30 @@ fn t3_claims_renews_and_releases_its_own_claims_with_the_smallest_grant() {
     assert_eq!(members.as_array().unwrap().len(), 1, "{team}");
     assert_eq!(members[0]["displayName"], "robin");
 
+    // What the writer's certificate filed is shown as `client` and 12 characters, with the
+    // whole IRI kept in the id.
+    let issue = data(
+        &adapter,
+        "T3Issue",
+        json!({ "id": "MYAPP-1", "comments": 1 }),
+    );
+    let creator = &issue["issue"]["creator"];
+    let shown = creator["displayName"].as_str().unwrap();
+    assert!(
+        shown.starts_with("client ") && shown.len() == 19,
+        "{creator}"
+    );
+    let id = creator["id"].as_str().unwrap();
+    assert!(
+        id.starts_with("author:urn:iki:host:gonk:client:") && id.len() == 96,
+        "{creator}"
+    );
+    let fingerprint = &id["author:urn:iki:host:gonk:client:".len()..];
+    assert!(
+        fingerprint.starts_with(&shown["client ".len()..]),
+        "{creator}"
+    );
+
     // Claimed from the menu, for the lease set, as this program's certificate.
     succeeds(update(1, json!({ "assigneeId": members[0]["id"] })));
     let claimed = read(1)["item"]["claim"].clone();
