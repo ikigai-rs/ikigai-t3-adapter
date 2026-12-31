@@ -420,14 +420,16 @@ impl QuicGonk {
         until: Instant,
         doing: Doing,
     ) -> Result<Answered, GonkError> {
-        self.ask_or(connection, iri, args, until, doing, |_| false)?
+        self.ask_or(connection, Verb::Source, iri, args, until, doing, |_| false)?
             .map_err(|e| self.failed(&e, doing))
     }
 
     /// [`ask`](Self::ask), which gives back gonk's own refusal when `kept` holds for it.
+    #[allow(clippy::too_many_arguments)]
     fn ask_or(
         &self,
         connection: &QuicResolver,
+        verb: Verb,
         iri: &str,
         args: Vec<Arg>,
         until: Instant,
@@ -439,8 +441,8 @@ impl QuicGonk {
             Doing::Labels => "application/sparql-results+json",
             _ => "application/json",
         };
-        let mut request = Request::new(Verb::Source, iri)
-            .with_arg("as", ArgRef::Inline(format.as_bytes().to_vec()));
+        let mut request =
+            Request::new(verb, iri).with_arg("as", ArgRef::Inline(format.as_bytes().to_vec()));
         for (name, value) in args {
             request = request.with_arg(name, ArgRef::Inline(value.into_bytes()));
         }
@@ -693,6 +695,24 @@ struct ItemDocument {
     item: Item,
 }
 
+/// A resource's contract, its Meta in JSON, as much of it as says which inputs a read takes.
+#[derive(Deserialize)]
+struct Contract {
+    actions: Vec<ContractAction>,
+}
+
+#[derive(Deserialize)]
+struct ContractAction {
+    verb: String,
+    #[serde(default)]
+    inputs: Vec<ContractInput>,
+}
+
+#[derive(Deserialize)]
+struct ContractInput {
+    name: String,
+}
+
 /// One page of an item's comments (ikigai-ledger 0.28.6, `comment`'s Source).
 #[derive(Deserialize)]
 struct CommentPageDocument {
@@ -845,18 +865,24 @@ impl QuicGonk {
         until: Instant,
     ) -> Result<Option<Item>, GonkError> {
         let what = format!("gonk's item in `{ledger}`");
-        let without = vec![("comments", "none".to_string())];
-        let answer = self.ask_or(
-            connection,
-            iri,
-            without,
-            until,
-            Doing::Item,
-            refuses_comments,
-        )?;
-        let answer = match answer {
-            Ok(answer) => answer,
-            Err(_) => self.ask(connection, iri, Vec::new(), until, Doing::Item)?,
+        let answer = if self.pages_comments(connection, iri, until) {
+            let without = vec![("comments", "none".to_string())];
+            let source = Verb::Source;
+            let answer = self.ask_or(
+                connection,
+                source,
+                iri,
+                without,
+                until,
+                Doing::Item,
+                refuses_comments,
+            )?;
+            match answer {
+                Ok(answer) => answer,
+                Err(_) => self.ask(connection, iri, Vec::new(), until, Doing::Item)?,
+            }
+        } else {
+            self.ask(connection, iri, Vec::new(), until, Doing::Item)?
         };
         let Answered::Json(json) = answer else {
             return Ok(None);
@@ -876,6 +902,31 @@ impl QuicGonk {
             item.older = page.next;
         }
         Ok(Some(item))
+    }
+
+    /// Whether the item's contract (its Meta) takes `comments` on a read, asked once for this
+    /// connection. Every item of a gonk has the same contract, so this asks it of the release.
+    /// Anything but a contract that names it is an older gonk, which is then asked for the whole
+    /// item, as before.
+    fn pages_comments(&self, connection: &QuicResolver, iri: &str, until: Instant) -> bool {
+        let meta = self.ask_or(
+            connection,
+            Verb::Meta,
+            iri,
+            Vec::new(),
+            until,
+            Doing::Item,
+            |_| true,
+        );
+        let Ok(Ok(Answered::Json(json))) = meta else {
+            return false;
+        };
+        let Ok(contract) = serde_json::from_slice::<Contract>(&json) else {
+            return false;
+        };
+        contract.actions.iter().any(|action| {
+            action.verb == "Source" && action.inputs.iter().any(|input| input.name == "comments")
+        })
     }
 
     /// One page of an item's comments, newest first in gonk's answer and oldest first here.
