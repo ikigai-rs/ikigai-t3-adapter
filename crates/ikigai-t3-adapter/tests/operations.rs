@@ -99,12 +99,13 @@ fn every_pinned_operation_validates_and_no_other_mutation_reaches_gonk() {
     assert_eq!(mutations, 5);
     assert_eq!(pinned.names().len(), QUERIES.len() + MUTATIONS.len());
 
-    // The other four never reach gonk, not even to read.
-    let asked = adapter.gonk.asked.load(Ordering::SeqCst);
+    // The other four never reach gonk, not even to read. A gonk of their own, so that a late read
+    // of a query above is not counted against them.
+    let adapter = Adapter::start(FakeGonk::with(&[("my-app", "MYAPP")]));
     for name in MUTATIONS.iter().filter(|name| **name != "T3CommentCreate") {
         adapter.call().graphql(name, variables(name)).send();
     }
-    assert_eq!(adapter.gonk.asked.load(Ordering::SeqCst), asked);
+    assert_eq!(adapter.gonk.asked.load(Ordering::SeqCst), 0);
     assert_eq!(adapter.gonk.written(), []);
 }
 
@@ -560,8 +561,14 @@ fn t3_is_told_in_time_when_a_read_does_not_end() {
         assert_eq!(reply.refusal(), sentence);
     }
     assert!(asked.elapsed() < Duration::from_secs(3));
-    // Reads nobody waits for any more still count, so they cannot pile up.
-    assert_eq!(adapter.gonk.asked.load(Ordering::SeqCst), MAX_READS);
+    // Reads nobody waits for any more still count, so they cannot pile up. Those that had a place
+    // may not have started when T3 was told: wait for them, with a limit.
+    let reads = || adapter.gonk.asked.load(Ordering::SeqCst);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while reads() < MAX_READS && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(reads(), MAX_READS);
 }
 
 #[test]

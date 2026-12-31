@@ -182,7 +182,16 @@ impl GonkDoor {
         config.transport_config(Arc::new(transport));
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let _inside = runtime.enter();
-        let endpoint = quinn::Endpoint::server(config, self.address).unwrap();
+        // The door that was stopped gives its socket back on a thread of its own, which may not
+        // have run yet: try again, with a limit, as `start` does.
+        let started = Instant::now();
+        let endpoint = loop {
+            match quinn::Endpoint::server(config.clone(), self.address) {
+                Ok(endpoint) => break endpoint,
+                Err(e) if started.elapsed() > Duration::from_secs(5) => panic!("{e}"),
+                Err(_) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        };
         let opened = Arc::new(AtomicUsize::new(0));
         let (door, count) = (endpoint.clone(), Arc::clone(&opened));
         runtime.spawn(async move {

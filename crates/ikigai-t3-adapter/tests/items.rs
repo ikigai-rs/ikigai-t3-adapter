@@ -1017,24 +1017,24 @@ fn a_list_never_reads_its_items_one_by_one() {
 #[test]
 fn one_request_makes_three_reads_at_most() {
     let ledgers: Vec<_> = (0..20).map(|n| format!("l{n}")).collect();
-    let mut gonk = FakeGonk::holding((1..=50).map(|n| item(n, "An item 12")).collect());
-    let teams = gonk.teams.as_mut().unwrap();
-    teams.extend(ledgers.iter().map(|ledger| Team {
-        ledger: ledger.clone(),
-        code: ledger.to_uppercase(),
-    }));
-    let adapter = Adapter::start(gonk);
-    let asked = |query: &str| {
-        let before = adapter.gonk.asked.load(Ordering::SeqCst);
-        let reply = adapter.call().query(query).send();
-        (reply, adapter.gonk.asked.load(Ordering::SeqCst) - before)
+    let gonk = || {
+        let mut gonk = FakeGonk::holding((1..=50).map(|n| item(n, "An item 12")).collect());
+        let teams = gonk.teams.as_mut().unwrap();
+        teams.extend(ledgers.iter().map(|ledger| Team {
+            ledger: ledger.clone(),
+            code: ledger.to_uppercase(),
+        }));
+        gonk
     };
     let too_many =
         "This query needs more than 3 reads of gonk, the most this adapter makes for one.";
     let many = |field: fn(usize) -> String| -> String {
         (1..=20).map(|n| format!("a{n}:{} ", field(n))).collect()
     };
-    for query in [
+    // A refusal answers at once, and the reads already given out run on threads of their own, so
+    // they may be counted after it. Each query that is refused has a gonk of its own, so that a
+    // late read is counted against it and no other, until the end of the test.
+    let refused = [
         format!("query T3Issue{{{}}}", many(|n| format!("issue(id:\"MYAPP-{n}\"){{id}}"))),
         format!(
             "query T3Issues{{{}}}",
@@ -1045,37 +1045,55 @@ fn one_request_makes_three_reads_at_most() {
         ),
         "query T3Team{teams(first:250){nodes{...F}}} fragment F on Team{labels(first:1){nodes{id}}}"
             .to_string(),
-    ] {
-        let before = adapter.gonk.asked.load(Ordering::SeqCst);
+    ]
+    .map(|query| {
+        let adapter = Adapter::start(gonk());
         let reply = adapter.call().query(&query).send();
         assert_eq!(reply.refusal(), too_many);
-        // The refusal can come before the fake has counted the last read it was given, which
-        // runs on a thread of its own: wait for it, with a limit, then make sure no more came.
-        let reads = || adapter.gonk.asked.load(Ordering::SeqCst) - before;
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while reads() < MAX_READS_PER_REQUEST && Instant::now() < deadline {
+        (adapter, MAX_READS_PER_REQUEST)
+    });
+    // Nothing is read for an answer that is an error already.
+    let failed = {
+        let adapter = Adapter::start(gonk());
+        let failed = "query T3Issue{teams(first:0){nodes{id}} issue(id:\"MYAPP-1\"){id}}";
+        let reply = adapter.call().query(failed).send();
+        assert_eq!(reply.refusal(), "`first` must be from 1 to 250.");
+        (adapter, 0)
+    };
+    let refused: Vec<_> = refused.into_iter().chain([failed]).collect();
+    let reads = |adapter: &Adapter| adapter.gonk.asked.load(Ordering::SeqCst);
+    // Wait for the reads each was given, with a limit.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    for (adapter, given) in &refused {
+        while reads(adapter) < *given && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
-        std::thread::sleep(Duration::from_millis(200));
-        assert_eq!(reads(), MAX_READS_PER_REQUEST);
+        assert_eq!(reads(adapter), *given);
     }
+
+    let adapter = Adapter::start(gonk());
+    let asked = |query: &str| {
+        let before = adapter.gonk.asked.load(Ordering::SeqCst);
+        let reply = adapter.call().query(query).send();
+        (reply, adapter.gonk.asked.load(Ordering::SeqCst) - before)
+    };
     // The same read under twenty names is one.
     let same = many(|_| {
         "issue(id:\"MYAPP-1\"){title comments(first:1,orderBy:createdAt){nodes{id}}}".into()
     });
-    let (reply, reads) = asked(&format!("query T3Issue{{{same}}}"));
+    let (reply, reads_made) = asked(&format!("query T3Issue{{{same}}}"));
     assert_eq!(reply.body["data"]["a20"]["title"], "An item 12");
-    assert_eq!(reads, 2);
-    // Nothing is read for an answer that is an error already.
-    let failed = "query T3Issue{teams(first:0){nodes{id}} issue(id:\"MYAPP-1\"){id}}";
-    let (reply, reads) = asked(failed);
-    assert_eq!(reply.refusal(), "`first` must be from 1 to 250.");
-    assert_eq!(reads, 0);
+    assert_eq!(reads_made, 2);
     // T3's own longest takes three, and is answered.
     let before = adapter.gonk.asked.load(Ordering::SeqCst);
     adapter.data("T3Issues", listing(json!({ "or": number("12", 12) })));
-    let reads = adapter.gonk.asked.load(Ordering::SeqCst) - before;
-    assert_eq!(reads, MAX_READS_PER_REQUEST);
+    let reads_made = adapter.gonk.asked.load(Ordering::SeqCst) - before;
+    assert_eq!(reads_made, MAX_READS_PER_REQUEST);
+
+    // However late a read came, none came beyond what each refused query was given.
+    for (adapter, given) in &refused {
+        assert_eq!(reads(adapter), *given);
+    }
 }
 
 /// A few kilobytes of query could ask for a long text a thousand times.
