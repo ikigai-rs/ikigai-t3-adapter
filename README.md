@@ -32,15 +32,17 @@ and `v0.1.18`, which send the same queries. Its newest release is on the
 
 On 2026-12-26 a person used it with T3 Code `v0.1.17`: T3 connected, the issue list loaded and items
 opened. On 2026-12-29 a person used it with T3 Code `v0.1.17` again, found that it worked, and saw a
-change refused. Nobody has run it with `v0.1.18` yet. These have not been tried in T3 itself:
+change refused. That day, with adapter `v0.1.0` and T3 Code `v0.1.17`, a person saw an issue with
+its text, labels, claim and comments, and sent a comment with the arrow button. It arrived in gonk
+under the adapter's certificate. Nobody has run it with `v0.1.18` yet. These have not been tried in T3 itself:
 
 - a search by an item's number
 - a second page of a list
 - the order of comments past the newest 50
 - starting a thread from an item
 - using T3 with the keyboard alone
-- writing a comment, changing an item state, or claiming and releasing from T3: these are tested
-  against real gonk, but not yet in T3's panel
+- closing or reopening an item, claiming or releasing it, choosing Deferred, or the label list:
+  these features of `v0.2.0` have not been seen in T3's panel
 
 ## How it works
 
@@ -166,13 +168,16 @@ program with.
    `my-app (MYAPP)`, where it says "Not bound". The issues are under "Issues" in the sidebar, or
    "Open issues" in the command palette.
 
-Steps 6 to 9 were written from T3's source at `v0.1.17` and `v0.1.18`, where they are the same, and
-not from a screen. The trial of 2026-12-26 went through them with `v0.1.17` but did not record their
-words. Not seen on a screen: the `Token:` and `Pairing URL:` lines of `t3 serve`, the pairing page and its field, the "Add project" and "Local folder"
-choices and the path they ask for, `t3 project add`, the settings page, the Linear row and its
-"Toggle Linear details" arrow, the key sent on Enter with no save button, the "Projects" row, the
-"Not bound" text, the ledger shown as `my-app (MYAPP)`, "Issues" in the sidebar, "Open issues" in
-the command palette, and "t3 command" under Settings, About.
+Steps 6 to 9 were written from T3's source at `v0.1.17` and `v0.1.18`, where they are the same.
+The trial of 2026-12-26 went through them with `v0.1.17` but did not record their words. On
+2026-12-29, with adapter `v0.1.0` and T3 Code `v0.1.17`, a person saw the "Pair with this environment" page, its
+"Pairing token" field and "Continue" button; Settings, "Source control & issues", "Issue trackers",
+the Linear row and its arrow, and "Personal API key". Once connected, the row said "Connected as
+t3-adapter", then "1 project linked". Under "Projects", the project's row said "Not bound", and
+its list offered `lantern (LANTERN)`. The person also saw "Issues" in the sidebar and the list.
+Not seen on a screen: the `Token:` and `Pairing URL:` lines of `t3 serve`, the "Add project" and
+"Local folder" choices and the path they ask for, `t3 project add`, the key sent on Enter with no
+save button, "Open issues" in the command palette, and "t3 command" under Settings, About.
 
 gonk may be stopped and started at any time. While it is down, T3 shows a sentence that says so, and
 the next query after it is back is answered.
@@ -321,7 +326,8 @@ certificate's fingerprint. T3 shows this program's own certificate as `t3-adapte
 other as `client` and the first 12 characters of its fingerprint, such as `client 0123456789ab`, in
 authors, assignees and comment authors. To see whose it is, run `ikigai-gonk client list` on gonk's
 machine and find the certificate whose fingerprint begins with those 12 characters. The whole IRI
-stays in the person's id, so two certificates are never shown as one person.
+stays in the person's id, so two certificates are never shown as one person. An item or comment
+filed with no author shows `ghost`, a name T3 supplies.
 
 **Text is shown as it was written.** The program sends an item's body and comments to T3 unchanged,
 and T3 shows them as Markdown. T3 removes unsafe HTML and links such as `javascript:`. It

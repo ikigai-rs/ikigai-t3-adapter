@@ -5,6 +5,8 @@ that carries it.
 
 ## Unreleased
 
+- The README records the T3 steps seen on 2026-12-29 and explains the `ghost` author.
+
 ## 0.2.0 (2026-12-30)
 
 **Upgrade from older versions:** replace the program and start it again. The key, the ledger codes,
