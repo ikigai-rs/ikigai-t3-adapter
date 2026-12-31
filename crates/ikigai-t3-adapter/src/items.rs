@@ -79,6 +79,15 @@ pub struct Item {
     /// The parts gonk left out, which then look empty.
     #[serde(default)]
     pub omitted: Vec<String>,
+    /// How many comments the item has, when `comments` holds only the newest of them: a gonk with
+    /// comment pages (ikigai-ledger 0.28.6) gives the first page with the item. `None` when
+    /// `comments` holds them all.
+    #[serde(skip)]
+    pub comments_total: Option<usize>,
+    /// Where the comments older than `comments` start, in gonk's words: the `before` of the next
+    /// page. `None` when there are none.
+    #[serde(skip)]
+    pub older: Option<String>,
 }
 
 impl Item {
@@ -94,8 +103,20 @@ pub struct Claim {
     pub principal: Option<String>,
 }
 
+/// One page of an item's comments, from a gonk with comment pages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommentPage {
+    /// The oldest first, as an item lists them.
+    pub comments: Vec<Comment>,
+    /// How many comments the item has.
+    pub total: usize,
+    /// The `before` of the page of older comments, or `None` at the end.
+    pub next: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Comment {
+    /// The comment's IRI.
     pub id: String,
     pub author: Option<String>,
     pub time: String,

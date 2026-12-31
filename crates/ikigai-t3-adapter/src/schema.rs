@@ -298,9 +298,14 @@ impl Query {
         // A comment's id starts with its issue's, because gonk has no way from the one to the other.
         if let Some((issue, comment)) = id.split_once('#') {
             if let Some(issue) = look(ctx, issue).await? {
-                let at = issue.item.comments.iter().position(|c| c.id == comment);
-                if let Some(at) = at {
-                    return Ok(Comment { issue, at });
+                let found = issue
+                    .item
+                    .comments
+                    .iter()
+                    .find(|c| c.id == comment)
+                    .cloned();
+                if let Some(comment) = found {
+                    return Ok(Comment { issue, comment });
                 }
             }
         }
@@ -707,6 +712,9 @@ impl Issue {
                 "Comments are listed by `createdAt` and nothing else.",
             ));
         }
+        if self.item.comments_total.is_some() {
+            return self.comment_page(ctx, first, after).await;
+        }
         // A comment is only ever added at the end, so the number of older ones stays right when more
         // arrive between two pages.
         let list = format!("the comments of {}, newest page first", self.item.iri);
@@ -720,10 +728,11 @@ impl Issue {
         let length = listed.len() * (FIELD + size_of::<Comment>());
         ctx.data::<Asked>()?.charge(length).map_err(Error::new)?;
         Ok(CommentConnection {
-            nodes: listed
-                .map(|at| Comment {
+            nodes: self.item.comments[listed]
+                .iter()
+                .map(|comment| Comment {
                     issue: self.clone(),
-                    at,
+                    comment: comment.clone(),
                 })
                 .collect(),
             page_info: if older == 0 {
@@ -751,21 +760,95 @@ impl Issue {
     }
 }
 
+impl Issue {
+    /// A page of comments from a gonk with comment pages, which gave the newest with the item.
+    /// The cursor names the comment a page ends before, so a comment written between two pages
+    /// moves none. Pages the item holds are read from it; an older one is one read of gonk.
+    async fn comment_page(
+        &self,
+        ctx: &Context<'_>,
+        first: usize,
+        after: Option<String>,
+    ) -> Result<CommentConnection> {
+        let list = format!(
+            "the comments of {}, newest page first, by name",
+            self.item.iri
+        );
+        let held = &self.item.comments;
+        let before = match &after {
+            None => None,
+            Some(after) => {
+                Some(cursor::read_name(&list, after).ok_or_else(|| Error::new(NO_CURSOR))?)
+            }
+        };
+        // Where the page ends among the comments the item holds, when they fill it or are the
+        // oldest. Otherwise the page is gonk's.
+        let end = match &before {
+            None => Some(held.len()),
+            Some(before) => held
+                .iter()
+                .position(|c| &c.id == before)
+                .filter(|at| *at >= first || self.item.older.is_none()),
+        };
+        let (listed, next) = match end {
+            Some(end) => {
+                let older = end.saturating_sub(first);
+                let listed = held[older..end].to_vec();
+                // The oldest listed is the `before` of the next page, which may be gonk's.
+                let more = older > 0 || self.item.older.is_some();
+                let next = listed.first().filter(|_| more).map(|c| c.id.clone());
+                (listed, next)
+            }
+            None => {
+                let before = before.unwrap_or_default();
+                let reads = ctx.data::<Reads>()?;
+                let asked = ctx.data::<Asked>()?;
+                let page = asked
+                    .comments(reads, &self.team.ledger, &self.item.iri, &before, first)
+                    .await
+                    .map_err(said)?;
+                (page.comments, page.next)
+            }
+        };
+        let length = listed.len() * (FIELD + size_of::<Comment>());
+        ctx.data::<Asked>()?.charge(length).map_err(Error::new)?;
+        let page_info = match next {
+            None => PageInfo::LAST,
+            Some(next) => PageInfo {
+                has_next_page: true,
+                end_cursor: Some(
+                    cursor::write_name(&list, &next).ok_or_else(|| Error::new(NO_CURSOR))?,
+                ),
+            },
+        };
+        Ok(CommentConnection {
+            nodes: listed
+                .into_iter()
+                .map(|comment| Comment {
+                    issue: self.clone(),
+                    comment,
+                })
+                .collect(),
+            page_info,
+        })
+    }
+}
+
 #[derive(SimpleObject)]
 pub struct IssueConnection {
     pub nodes: Vec<Issue>,
     pub page_info: PageInfo,
 }
 
-/// One comment of an item, by its place among them.
+/// One comment of an item.
 pub struct Comment {
     issue: Issue,
-    at: usize,
+    comment: crate::items::Comment,
 }
 
 impl Comment {
     fn comment(&self) -> &crate::items::Comment {
-        &self.issue.item.comments[self.at]
+        &self.comment
     }
 }
 

@@ -730,6 +730,63 @@ fn comments_page_from_the_newest_to_the_oldest() {
     assert_eq!(adapter.refused("T3Comments", asked), NO_CURSOR);
 }
 
+/// A gonk with comment pages gives the newest with the item, and the adapter reads each older page
+/// that the item does not hold, one read for each.
+#[test]
+fn comment_pages_reach_the_oldest_comment() {
+    let long = Item {
+        comments: comments(120),
+        ..item(1, "Much discussed")
+    };
+    let mut gonk = FakeGonk::holding(vec![long]);
+    gonk.comment_pages = Some(60);
+    let adapter = Adapter::start(gonk);
+    let page = |after: &Value| {
+        let next = json!({ "id": "MYAPP-1", "first": 50, "after": after });
+        adapter.data("T3Comments", next)["issue"]["comments"].clone()
+    };
+    let list = |range: std::ops::RangeInclusive<usize>| range.collect::<Vec<_>>();
+    let issue = adapter.data("T3Issue", json!({ "id": "MYAPP-1", "comments": 50 }));
+    let first = &issue["issue"]["comments"];
+    assert_eq!(numbers(first), list(71..=120));
+    assert_eq!(first["pageInfo"]["hasNextPage"], true);
+    let comment = |n: usize| format!("urn:iki:ledger:my-app:comment:01test{n}");
+    let older = |reads: Vec<Asked>| -> Vec<String> {
+        let before = |read| match read {
+            Asked::Comments(_, before) => Some(before),
+            _ => None,
+        };
+        reads.into_iter().filter_map(before).collect()
+    };
+    let taken = || std::mem::take(&mut *adapter.gonk.reads.lock().unwrap());
+    assert_eq!(older(taken()), Vec::<String>::new());
+
+    // Comments that arrive between two pages change nothing that follows.
+    adapter.gonk.items.lock().unwrap()[0].comments = comments(123);
+    let second = page(&first["pageInfo"]["endCursor"]);
+    assert_eq!(numbers(&second), list(21..=70));
+    assert_eq!(older(taken()), [comment(71)]);
+    let third = page(&second["pageInfo"]["endCursor"]);
+    assert_eq!(numbers(&third), list(1..=20));
+    assert_eq!(older(taken()), [comment(21)]);
+    let last = json!({ "hasNextPage": false, "endCursor": null });
+    assert_eq!(third["pageInfo"], last);
+
+    // A page the item holds is read from it.
+    let list_name =
+        "the comments of urn:iki:ledger:my-app:item:01test1, newest page first, by name";
+    let before = ikigai_t3_adapter::cursor::write_name(list_name, &comment(120)).unwrap();
+    let held = page(&json!(before));
+    assert_eq!(numbers(&held), list(70..=119));
+    assert_eq!(older(taken()), Vec::<String>::new());
+
+    // A counted cursor is not one of these.
+    let counted = "the comments of urn:iki:ledger:my-app:item:01test1, newest page first";
+    let counted = ikigai_t3_adapter::cursor::write(counted, 50).unwrap();
+    let asked = json!({ "id": "MYAPP-1", "first": 50, "after": counted });
+    assert_eq!(adapter.refused("T3Comments", asked), NO_CURSOR);
+}
+
 /// JSON writes a control character as six bytes, so an answer can be far longer than its text.
 #[test]
 fn an_answer_is_measured_as_it_is_sent() {
@@ -809,6 +866,7 @@ fn what_t3_is_not_shown_is_not_found_in_the_same_words() {
         .map(|read| match read {
             Asked::Item(ledger, id) => (ledger, id),
             Asked::Page(ask) => panic!("{ask:?}"),
+            Asked::Comments(..) => panic!("{read:?}"),
         })
         .collect();
     read.sort();

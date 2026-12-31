@@ -39,6 +39,8 @@ under the adapter's certificate. Nobody has run it with `v0.1.18` yet. These hav
 - a search by an item's number
 - a second page of a list
 - the order of comments past the newest 50
+- an issue with more than 2 MiB of comments, which opens only when gonk is `ledger-v0.28.6` or
+  later: an older gonk sends an item whole, and the adapter reads at most 2 MiB of one answer
 - starting a thread from an item
 - using T3 with the keyboard alone
 - closing or reopening an item, claiming or releasing it, choosing Deferred, or the label list:

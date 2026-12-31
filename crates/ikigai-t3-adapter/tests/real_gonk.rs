@@ -973,3 +973,96 @@ fn deferred_item_is_in_the_open_list_and_on_its_page() {
     let issue = data(&adapter, "T3Issue", json!({"id": "MYAPP-1", "comments": 1}));
     assert_eq!(issue["issue"]["state"]["id"], "gonk-deferred");
 }
+
+/// An item with 8 MB of comments opens in T3 on a gonk with comment pages (ikigai-ledger 0.28.6),
+/// and every comment is reached a page at a time. On an older gonk an item still opens as it did,
+/// with every comment, and one larger than the adapter reads is refused as before.
+#[test]
+#[ignore = "needs the released ikigai-gonk; run with `cargo test --test real_gonk -- --ignored`"]
+fn an_item_with_8_mb_of_comments_opens_and_every_comment_is_reached() {
+    const COMMENTS: usize = 40;
+    let mut gonk = Gonk::scratch();
+    let writer = gonk.add("writer", &["my-app=write"]);
+    let folder = gonk.add("t3-adapter", &["my-app=read"]);
+    gonk.start();
+    let writer = Client::with(&writer, gonk.address);
+    writer.file("my-app", "Small").unwrap();
+    writer.file("my-app", "Much discussed").unwrap();
+    let comment = |item: &str, text: &str| {
+        let content = [("item", item), ("content", text)];
+        writer
+            .issue(Verb::Sink, "urn:iki:ledger:my-app:comment", &content)
+            .unwrap();
+    };
+    comment("1", "comment 1");
+    comment("1", "comment 2");
+    // 200 KiB each, and its number first.
+    let long = |n: usize| format!("comment {n} {}", "x".repeat(200 * 1024));
+    for n in 1..=COMMENTS {
+        comment("2", &long(n));
+    }
+    let pages = [("item", "2"), ("as", "application/json")];
+    let paged = writer
+        .issue(Verb::Source, "urn:iki:ledger:my-app:comment", &pages)
+        .is_ok();
+
+    let home = tempfile::tempdir().unwrap();
+    configure(home.path(), &gonk, &folder);
+    let adapter = Serving::configured(home.path(), gonk);
+    let number = |c: &Value| -> usize {
+        let body = c["body"].as_str().unwrap();
+        let mut words = body.split(' ');
+        assert_eq!(words.next(), Some("comment"));
+        words.next().unwrap().parse().unwrap()
+    };
+    let numbers = |comments: &Value| -> Vec<usize> {
+        comments["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(number)
+            .collect()
+    };
+
+    // A small item opens with every comment, on either gonk.
+    let small = data(
+        &adapter,
+        "T3Issue",
+        json!({ "id": "MYAPP-1", "comments": 50 }),
+    );
+    assert_eq!(numbers(&small["issue"]["comments"]), [1, 2]);
+    assert_eq!(small["issue"]["comments"]["pageInfo"]["hasNextPage"], false);
+
+    let asked = json!({ "id": "MYAPP-2", "comments": 50 });
+    if !paged {
+        let reply = adapter.call().graphql("T3Issue", asked).send();
+        assert_eq!(
+            reply.refusal(),
+            "gonk's answer is larger than 2048 KiB, the most this adapter reads."
+        );
+        return;
+    }
+    let issue = data(&adapter, "T3Issue", asked);
+    Generated::pinned().check("T3Issue", &issue).unwrap();
+    let mut comments = issue["issue"]["comments"].clone();
+    let mut seen = Vec::new();
+    loop {
+        let page = numbers(&comments);
+        assert!(!page.is_empty(), "{comments}");
+        // Oldest first inside a page, and each page older than the one before.
+        assert!(page.windows(2).all(|w| w[0] + 1 == w[1]), "{page:?}");
+        seen.splice(0..0, page);
+        if comments["pageInfo"]["hasNextPage"] == false {
+            break;
+        }
+        let next = json!({
+            "id": issue["issue"]["id"],
+            "first": 50,
+            "after": comments["pageInfo"]["endCursor"],
+        });
+        let answer = data(&adapter, "T3Comments", next);
+        Generated::pinned().check("T3Comments", &answer).unwrap();
+        comments = answer["issue"]["comments"].clone();
+    }
+    assert_eq!(seen, (1..=COMMENTS).collect::<Vec<_>>());
+}

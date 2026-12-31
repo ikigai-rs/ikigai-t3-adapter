@@ -18,7 +18,7 @@ use ikigai_t3_adapter::door::Door;
 use ikigai_t3_adapter::gonk::{
     Action, Comments, Gonk, GonkError, GonkState, Items, State, Team, Unwritten,
 };
-use ikigai_t3_adapter::items::{Ask, Claim, Comment, Item, Page, Sort, Status};
+use ikigai_t3_adapter::items::{Ask, Claim, Comment, CommentPage, Item, Page, Sort, Status};
 use ikigai_t3_adapter::key::KeyFile;
 use ikigai_t3_adapter::quic::READ_LIMIT;
 use ikigai_t3_adapter::reads::PATIENCE;
@@ -61,6 +61,9 @@ pub struct FakeGonk {
     /// Every comment written, as `(ledger, item, text)`, in order. A test that counts writes counts
     /// these: nothing else in the trait writes.
     pub writes: Mutex<Vec<(String, String, String)>>,
+    /// Like a gonk with comment pages: an item comes with this many of its newest comments, and
+    /// the older ones are read a page at a time. `None` gives every comment, as an older gonk.
+    pub comment_pages: Option<usize>,
     /// How a comment is answered, once it is recorded. `None` is written.
     pub comment_answer: Mutex<Option<Unwritten>>,
 }
@@ -69,6 +72,8 @@ pub struct FakeGonk {
 pub enum Asked {
     Page(Ask),
     Item(String, String),
+    /// The ledger, and the comment the page ends before.
+    Comments(String, String),
 }
 
 /// An open item in `my-app`, filed as many seconds into 2026 as its number, and never changed.
@@ -92,6 +97,8 @@ pub fn item(number: u64, title: &str) -> Item {
         modified: time.to_string(),
         comments: Vec::new(),
         omitted: Vec::new(),
+        comments_total: None,
+        older: None,
     }
 }
 
@@ -128,7 +135,7 @@ impl FakeGonk {
         let reads = std::mem::take(&mut *self.reads.lock().unwrap());
         let page = |read| match read {
             Asked::Page(ask) => Some(ask),
-            Asked::Item(..) => None,
+            Asked::Item(..) | Asked::Comments(..) => None,
         };
         reads.into_iter().filter_map(page).collect()
     }
@@ -162,6 +169,7 @@ impl FakeGonk {
             most: AtomicUsize::new(0),
             writes: Mutex::default(),
             comment_answer: Mutex::default(),
+            comment_pages: None,
         }
     }
 }
@@ -238,7 +246,46 @@ impl Items for FakeGonk {
         let items = self.items.lock().unwrap();
         let mut items = items.iter().filter(|item| item.iri.starts_with(&ours));
         let found = items.find(|item| item.iri == iri || item.number.to_string() == id);
-        Ok(found.cloned())
+        let Some(mut item) = found.cloned() else {
+            return Ok(None);
+        };
+        if let Some(first) = self.comment_pages {
+            let total = item.comments.len();
+            let older = total.saturating_sub(first);
+            item.older = item
+                .comments
+                .get(older)
+                .filter(|_| older > 0)
+                .map(|c| c.id.clone());
+            item.comments.drain(..older);
+            item.comments_total = Some(total);
+        }
+        Ok(Some(item))
+    }
+
+    fn comments(
+        &self,
+        ledger: &str,
+        item: &str,
+        before: &str,
+        limit: usize,
+    ) -> Result<CommentPage, GonkError> {
+        let read = Asked::Comments(ledger.to_string(), before.to_string());
+        self.reads.lock().unwrap().push(read);
+        self.read(|| self.fails.clone().map_or(Ok(()), Err))?;
+        let items = self.items.lock().unwrap();
+        let item = items.iter().find(|i| i.iri == item).unwrap();
+        let end = item.comments.iter().position(|c| c.id == before).unwrap();
+        let older = end.saturating_sub(limit);
+        Ok(CommentPage {
+            comments: item.comments[older..end].to_vec(),
+            total: item.comments.len(),
+            next: item
+                .comments
+                .get(older)
+                .filter(|_| older > 0)
+                .map(|c| c.id.clone()),
+        })
     }
 }
 

@@ -5,6 +5,12 @@ that carries it.
 
 ## Unreleased
 
+- An issue with more than 2 MiB of comments opens in T3, and its older comments load a page at a
+  time, when gonk carries ikigai-ledger 0.28.6 or later (`ledger-v0.28.6`). The adapter reads the
+  item without its comments and the newest 100 of them, then each older page as T3 asks for it.
+  With an older gonk an issue is read whole, as before, and one larger than 2 MiB still cannot be
+  opened. A single comment larger than 2 MiB is refused with a sentence that says so. Nothing
+  persisted changes.
 - The README records the T3 steps seen on 2026-12-29 and explains the `ghost` author.
 
 ## 0.2.0 (2026-12-30)

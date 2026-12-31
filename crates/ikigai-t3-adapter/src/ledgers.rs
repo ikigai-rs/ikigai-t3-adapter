@@ -5,7 +5,7 @@ use std::sync::{Mutex, PoisonError};
 
 use crate::codes::{CodeFile, LeftOut, Plan};
 use crate::gonk::{Comments, Gonk, GonkError, GonkState, Inventory, Items, State, Team, Unwritten};
-use crate::items::{Ask, Item, Page};
+use crate::items::{Ask, CommentPage, Item, Page};
 use crate::text::log;
 
 /// gonk's list, read anew for every request, so a changed grant shows at the next one.
@@ -115,6 +115,16 @@ impl<I: Inventory + Items> Items for Ledgers<I> {
     fn item(&self, ledger: &str, id: &str) -> Result<Option<Item>, GonkError> {
         self.gonk.item(ledger, id)
     }
+
+    fn comments(
+        &self,
+        ledger: &str,
+        item: &str,
+        before: &str,
+        limit: usize,
+    ) -> Result<CommentPage, GonkError> {
+        self.gonk.comments(ledger, item, before, limit)
+    }
 }
 
 impl<I: Inventory + Items + Comments> Comments for Ledgers<I> {
@@ -152,6 +162,10 @@ mod tests {
         }
 
         fn item(&self, _: &str, _: &str) -> Result<Option<Item>, GonkError> {
+            unreachable!("these tests list ledgers only")
+        }
+
+        fn comments(&self, _: &str, _: &str, _: &str, _: usize) -> Result<CommentPage, GonkError> {
             unreachable!("these tests list ledgers only")
         }
     }
