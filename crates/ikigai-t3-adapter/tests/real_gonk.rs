@@ -459,7 +459,10 @@ fn t3_comments_with_the_comment_grant_and_can_do_nothing_else() {
 
 #[test]
 #[ignore = "needs the released ikigai-gonk; run with `cargo test --test real_gonk -- --ignored`"]
-fn close_with_an_old_digest_releases_a_new_claim() {
+/// A claim made between a close's read and its write. A gonk whose close takes `if_claim_digest`
+/// (ikigai-ledger 0.28.6) refuses the close, and the claim stays. An older one closes the item and
+/// ends the claim, as the README says.
+fn a_claim_made_after_the_read_refuses_the_close_or_ends_on_an_older_gonk() {
     let mut gonk = Gonk::scratch();
     let owner_folder = gonk.add("writer", &["my-app=write"]);
     let adapter_folder = gonk.add_with(
@@ -516,10 +519,68 @@ fn close_with_an_old_digest_releases_a_new_claim() {
             &[("item", "1"), ("content", "other")],
         )
         .unwrap();
-    // A ledger with a claim guard should make the close below fail.
     let claimed = read();
     assert_eq!(claimed["item"]["claim"]["holder"], "other");
     assert_eq!(claimed["item"]["digest"], digest);
+    // The close contract names the guard exactly when the item has the digest for it.
+    let contract = closer
+        .issue(
+            Verb::Meta,
+            "urn:iki:ledger:my-app:close",
+            &[("as", "application/json")],
+        )
+        .unwrap();
+    let guarded = String::from_utf8_lossy(&contract.bytes).contains("\"if_claim_digest\"");
+    assert_eq!(
+        guarded,
+        before["item"]["claim_digest"].is_string(),
+        "{before}"
+    );
+    if let Some(claim_digest) = before["item"]["claim_digest"].as_str() {
+        // What the adapter sends: both digests of the read made before the claim.
+        assert_ne!(claimed["item"]["claim_digest"], claim_digest);
+        let refused = closer.issue(
+            Verb::Sink,
+            "urn:iki:ledger:my-app:close",
+            &[
+                ("item", "1"),
+                ("reason", "done"),
+                ("if_digest", digest),
+                ("if_claim_digest", claim_digest),
+            ],
+        );
+        let Err(Error::Conflict(message)) = refused else {
+            panic!("{refused:?}");
+        };
+        assert_eq!(
+            ikigai_t3_adapter::quic::claim_changed(&message),
+            "other claimed this item just now, so nothing was closed."
+        );
+        assert_eq!(read()["item"], claimed["item"]);
+        writer
+            .issue(
+                Verb::Delete,
+                "urn:iki:ledger:my-app:claim",
+                &[("item", "1")],
+            )
+            .unwrap();
+        // With nobody holding it again, the same read's claim digest holds.
+        closer
+            .issue(
+                Verb::Sink,
+                "urn:iki:ledger:my-app:close",
+                &[
+                    ("item", "1"),
+                    ("reason", "done"),
+                    ("if_digest", digest),
+                    ("if_claim_digest", claim_digest),
+                ],
+            )
+            .unwrap();
+        assert_eq!(read()["item"]["status"], "closed");
+        return;
+    }
+    // An older gonk has no claim guard: the close ends the claim made after the read.
     closer
         .issue(
             Verb::Sink,
@@ -983,7 +1044,12 @@ fn an_item_with_8_mb_of_comments_opens_and_every_comment_is_reached() {
     const COMMENTS: usize = 40;
     let mut gonk = Gonk::scratch();
     let writer = gonk.add("writer", &["my-app=write"]);
-    let folder = gonk.add("t3-adapter", &["my-app=read"]);
+    let scopes = [
+        "urn:cap:ledger:close:my-app",
+        CLAIM_SCOPES[0],
+        "urn:cap:store:write:graph:urn:iki:ledger:graph:my-app",
+    ];
+    let folder = gonk.add_with("t3-adapter", &["my-app=read"], &scopes);
     gonk.start();
     let writer = Client::with(&writer, gonk.address);
     writer.file("my-app", "Small").unwrap();
@@ -1034,13 +1100,32 @@ fn an_item_with_8_mb_of_comments_opens_and_every_comment_is_reached() {
     assert_eq!(small["issue"]["comments"]["pageInfo"]["hasNextPage"], false);
 
     let asked = json!({ "id": "MYAPP-2", "comments": 50 });
+    let update = |state: &str| {
+        let input = json!({ "id": "MYAPP-2", "input": { "stateId": state } });
+        adapter.call().graphql("T3IssueUpdate", input).send()
+    };
     if !paged {
         let reply = adapter.call().graphql("T3Issue", asked).send();
         assert_eq!(
             reply.refusal(),
             "gonk's answer is larger than 2048 KiB, the most this adapter reads."
         );
+        // An older gonk sends the item whole before a write too, so the write is refused as before.
+        assert_eq!(
+            update("gonk-done").refusal(),
+            "gonk's answer is larger than 2048 KiB, the most this adapter reads. The state change \
+             was not sent, so nothing was written."
+        );
         return;
+    }
+    // The read before each write leaves the comments out, so each of these is written.
+    for state in ["gonk-claimed", "gonk-open", "gonk-done", "gonk-open"] {
+        let reply = update(state);
+        assert_eq!(
+            reply.body["data"]["issueUpdate"]["success"], true,
+            "{state}: {}",
+            reply.body
+        );
     }
     let issue = data(&adapter, "T3Issue", asked);
     Generated::pinned().check("T3Issue", &issue).unwrap();

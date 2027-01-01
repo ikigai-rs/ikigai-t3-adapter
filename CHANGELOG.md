@@ -5,6 +5,13 @@ that carries it.
 
 ## Unreleased
 
+- With gonk `ledger-v0.28.6` or later, a close from T3 is refused when somebody claimed the item
+  after the adapter's read and before the close, and T3 says who claimed it and that nothing was
+  closed. The claim stays. The adapter sends the claim digest of the read it already makes,
+  `if_claim_digest`, only when gonk's close contract lists it; an older gonk is closed as before.
+- With gonk `ledger-v0.28.6` or later, an issue with more than 2 MiB of comments can be closed,
+  reopened, claimed and released from T3: the read before each write leaves the comments out.
+  Nothing persisted changes.
 - An issue with more than 2 MiB of comments opens in T3, and its older comments load a page at a
   time, when gonk carries ikigai-ledger 0.28.6 or later (`ledger-v0.28.6`). The adapter reads the
   item without its comments and the newest 100 of them, then each older page as T3 asks for it.

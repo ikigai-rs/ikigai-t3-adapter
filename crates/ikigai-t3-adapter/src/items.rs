@@ -67,6 +67,10 @@ pub struct Item {
     pub closed_at: Option<String>,
     #[serde(default)]
     pub digest: Option<String>,
+    /// Who holds the item and what it awaits, as one digest (ikigai-ledger 0.28.6), which a close
+    /// sends as `if_claim_digest`. `None` from an older gonk.
+    #[serde(default)]
+    pub claim_digest: Option<String>,
     #[serde(default)]
     pub awaiting: Option<String>,
     pub labels: Vec<String>,

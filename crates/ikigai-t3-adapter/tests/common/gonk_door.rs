@@ -3,7 +3,7 @@
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -68,6 +68,8 @@ pub struct GonkDoor {
     pub opened: Arc<AtomicUsize>,
     /// Bytes of an endless answer.
     pub sent: Arc<AtomicU64>,
+    /// Whether `close`'s contract takes `if_claim_digest`, as ikigai-ledger 0.28.6's does.
+    pub claim_guard: Arc<AtomicBool>,
     server: Identity,
     client: Identity,
     serving: Option<(Drain, JoinHandle<()>)>,
@@ -85,6 +87,7 @@ impl GonkDoor {
             last: Arc::default(),
             opened: Arc::default(),
             sent: Arc::default(),
+            claim_guard: Arc::default(),
             server: ikigai_quic::generate(),
             client: ikigai_quic::generate(),
             serving: None,
@@ -126,7 +129,12 @@ impl GonkDoor {
         };
         let opened = Arc::clone(&self.opened);
         let space = EndpointSpace::new().bind(EveryName, everything);
-        let kernel = Kernel::with_meta_renderer(Arc::new(space), Arc::new(Contract));
+        let kernel = Kernel::with_meta_renderer(
+            Arc::new(space),
+            Arc::new(Contract {
+                claim_guard: Arc::clone(&self.claim_guard),
+            }),
+        );
         let drain = Drain::new();
         let (stop, server) = (drain.clone(), copy(&self.server));
         let admitted = [self.client.cert_pem.clone()];
@@ -241,15 +249,24 @@ impl Drop for NoCall {
 
 /// Every name's Meta, in the part of gonk's JSON contract the adapter reads: a gonk with comment
 /// pages, whose reads take `comments` (ikigai-ledger 0.28.6). The older contract is the real
-/// gonk's, in `tests/real_gonk.rs`.
-struct Contract;
+/// gonk's, in `tests/real_gonk.rs`. With `claim_guard`, writes also take `if_claim_digest`, as
+/// `close` does from ikigai-ledger 0.28.6.
+struct Contract {
+    claim_guard: Arc<AtomicBool>,
+}
 
 impl MetaRenderer for Contract {
     fn render(&self, _: &Description, _: &ReprType) -> Result<Representation, Error> {
-        let contract = serde_json::json!({
-            "id": "door",
-            "actions": [{ "verb": "Source", "inputs": [{ "name": "as" }, { "name": "comments" }] }],
-        });
+        let mut actions = vec![
+            serde_json::json!({ "verb": "Source", "inputs": [{ "name": "as" }, { "name": "comments" }] }),
+        ];
+        if self.claim_guard.load(Ordering::SeqCst) {
+            actions.push(serde_json::json!({
+                "verb": "Sink",
+                "inputs": [{ "name": "item" }, { "name": "if_digest" }, { "name": "if_claim_digest" }],
+            }));
+        }
+        let contract = serde_json::json!({ "id": "door", "actions": actions });
         Ok(Representation::new(
             ReprType::new("application/json"),
             contract.to_string().into_bytes(),

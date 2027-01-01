@@ -89,6 +89,7 @@ pub fn item(number: u64, title: &str) -> Item {
         closed_reason: None,
         closed_at: None,
         digest: Some("test-digest".to_string()),
+        claim_digest: None,
         awaiting: None,
         labels: Vec::new(),
         author: Some("robin".to_string()),
