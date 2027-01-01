@@ -5,6 +5,12 @@ that carries it.
 
 ## Unreleased
 
+## 0.3.0 (2026-12-31)
+
+**Upgrade from older versions:** replace the program and start it again. The key, the ledger codes,
+the settings, the certificate and the grant stay as they are, from 0.1.0 or 0.2.0. What is new here
+needs gonk `ledger-v0.28.6` or later; this program still works with an older gonk, without it.
+
 - With gonk `ledger-v0.28.6` or later, a close from T3 is refused when somebody claimed the item
   after the adapter's read and before the close, and T3 says who claimed it and that nothing was
   closed. The claim stays. The adapter sends the claim digest of the read it already makes,
