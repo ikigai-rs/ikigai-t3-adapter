@@ -19,7 +19,7 @@ use tokio::sync::{OnceCell, Semaphore};
 use tokio::time::Instant;
 
 use crate::gonk::{may_have_been_written, Gonk, GonkError, State, Team, Unwritten};
-use crate::items::{Ask, Item, Page};
+use crate::items::{Ask, CommentPage, Item, Page};
 use crate::quic::MAX_ANSWER;
 use crate::text::{brief, cut, log};
 
@@ -164,6 +164,22 @@ impl Asked {
             Ok(item.await?.map(Arc::new))
         };
         self.items.get((ledger.to_string(), id), read).await
+    }
+
+    /// At most `limit` comments of the item `item` older than the comment `before`, all IRIs.
+    pub async fn comments(
+        &self,
+        reads: &Reads,
+        ledger: &str,
+        item: &str,
+        before: &str,
+        limit: usize,
+    ) -> Result<CommentPage, GonkError> {
+        let (of, item, before) = (ledger.to_owned(), item.to_owned(), before.to_owned());
+        self.read(reads, Some(ledger), move |gonk| {
+            gonk.comments(&of, &item, &before, limit)
+        })
+        .await
     }
 
     /// One read per ledger, shared even when two fields ask for different page sizes.
@@ -548,6 +564,9 @@ mod state_tests {
             unreachable!()
         }
         fn item(&self, _: &str, _: &str) -> Result<Option<Item>, GonkError> {
+            unreachable!()
+        }
+        fn comments(&self, _: &str, _: &str, _: &str, _: usize) -> Result<CommentPage, GonkError> {
             unreachable!()
         }
     }

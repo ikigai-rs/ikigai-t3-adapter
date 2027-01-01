@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use ikigai_core::{
-    Bindings, Body, Bytes, Capability, Endpoint, EndpointSpace, Error, Grammar, Invocation, Iri,
-    Kernel, ReprType, Representation, Verb,
+    Bindings, Body, Bytes, Capability, Description, Endpoint, EndpointSpace, Error, Grammar,
+    Invocation, Iri, Kernel, MetaRenderer, ReprType, Representation, Verb,
 };
 use ikigai_quic::{Admission, Drain, Identity, Session};
 use ikigai_t3_adapter::quic::CertificateFiles;
@@ -126,7 +126,7 @@ impl GonkDoor {
         };
         let opened = Arc::clone(&self.opened);
         let space = EndpointSpace::new().bind(EveryName, everything);
-        let kernel = Kernel::new(Arc::new(space));
+        let kernel = Kernel::with_meta_renderer(Arc::new(space), Arc::new(Contract));
         let drain = Drain::new();
         let (stop, server) = (drain.clone(), copy(&self.server));
         let admitted = [self.client.cert_pem.clone()];
@@ -236,6 +236,24 @@ impl Drop for NoCall {
     fn drop(&mut self) {
         self.endpoint.close(0u32.into(), b"");
         self.runtime.block_on(self.endpoint.wait_idle());
+    }
+}
+
+/// Every name's Meta, in the part of gonk's JSON contract the adapter reads: a gonk with comment
+/// pages, whose reads take `comments` (ikigai-ledger 0.28.6). The older contract is the real
+/// gonk's, in `tests/real_gonk.rs`.
+struct Contract;
+
+impl MetaRenderer for Contract {
+    fn render(&self, _: &Description, _: &ReprType) -> Result<Representation, Error> {
+        let contract = serde_json::json!({
+            "id": "door",
+            "actions": [{ "verb": "Source", "inputs": [{ "name": "as" }, { "name": "comments" }] }],
+        });
+        Ok(Representation::new(
+            ReprType::new("application/json"),
+            contract.to_string().into_bytes(),
+        ))
     }
 }
 

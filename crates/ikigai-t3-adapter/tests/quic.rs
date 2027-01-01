@@ -515,14 +515,16 @@ fn a_page_that_is_not_what_was_asked_for_is_refused() {
 
 #[test]
 fn an_item_is_there_or_not_or_could_not_be_read() {
-    let whole = json!({ "schema": 1, "ledger": "my-app", "item": item(12) });
+    let mut row = item(12);
+    row["omitted"] = json!([]);
+    let whole = json!({ "schema": 1, "ledger": "my-app", "item": row });
     let name = "urn:iki:ledger:my-app:item:12";
     let scene = scene(Answer::Each(vec![(name, whole.to_string())]));
     let found = scene.gonk.item("my-app", "12").unwrap().unwrap();
     assert_eq!(found.number, 12);
     assert_eq!(
         scene.door.last.lock().unwrap().clone(),
-        [name, "as=application/json"]
+        [name, "as=application/json", "comments=none"]
     );
     assert_eq!(scene.gonk.item("my-app", "13"), Ok(None));
 
@@ -552,6 +554,86 @@ fn an_item_is_there_or_not_or_could_not_be_read() {
     scene.door.stop();
     let down = scene.gonk.item("my-app", "12").unwrap_err().said;
     assert!(down.contains(&address.to_string()), "{down}");
+}
+
+/// A gonk with comment pages leaves the comments out of the item, as it was asked, and gives the
+/// newest page of them on the same connection.
+#[test]
+fn an_item_comes_with_the_newest_page_of_its_comments() {
+    let name = "urn:iki:ledger:my-app:item:12";
+    let source = "urn:iki:ledger:my-app:comment";
+    let iri = "urn:iki:ledger:my-app:item:01test12";
+    let mut row = item(12);
+    row["omitted"] = json!(["comments"]);
+    let whole = json!({ "schema": 1, "ledger": "my-app", "item": row });
+    let comment = |n: u64| {
+        json!({
+            "id": format!("urn:iki:ledger:my-app:comment:0{n}"), "author": null,
+            "time": "2026-01-03T00:00:00.000Z", "text": format!("comment {n}"), "kind": "comment",
+        })
+    };
+    let page = json!({
+        "schema": 1, "ledger": "my-app", "item": iri, "total": 9,
+        "comments": [comment(9), comment(8)], "next": "urn:iki:ledger:my-app:comment:08",
+    });
+    let answers = vec![(name, whole.to_string()), (source, page.to_string())];
+    let scene = scene(Answer::Each(answers));
+    let found = scene.gonk.item("my-app", "12").unwrap().unwrap();
+    let texts: Vec<_> = found.comments.iter().map(|c| c.text.as_str()).collect();
+    assert_eq!(texts, ["comment 8", "comment 9"]);
+    assert_eq!(found.comments_total, Some(9));
+    assert_eq!(
+        found.older.as_deref(),
+        Some("urn:iki:ledger:my-app:comment:08")
+    );
+    assert!(!found.omits("comments"));
+    assert_eq!(scene.door.opened.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        scene.door.last.lock().unwrap().clone(),
+        [
+            source,
+            "as=application/json",
+            &format!("item={iri}"),
+            "limit=100",
+            "max-bytes=1048576",
+        ]
+    );
+
+    // An older page names the comment it ends before.
+    let older = scene
+        .gonk
+        .comments("my-app", iri, "urn:iki:ledger:my-app:comment:08", 50)
+        .unwrap();
+    assert_eq!(older.total, 9);
+    assert_eq!(
+        scene.door.last.lock().unwrap().clone(),
+        [
+            source,
+            "as=application/json",
+            "before=urn:iki:ledger:my-app:comment:08",
+            &format!("item={iri}"),
+            "limit=50",
+            "max-bytes=1048576",
+        ]
+    );
+
+    // A page of another item is not this item's.
+    let mut other = page.clone();
+    other["item"] = json!("urn:iki:ledger:my-app:item:01other");
+    let answers = vec![(name, whole.to_string()), (source, other.to_string())];
+    scene.door.says(Answer::Each(answers));
+    let refused = scene.gonk.item("my-app", "12").unwrap_err().said;
+    assert!(refused.contains("they are of another item"), "{refused}");
+
+    // One comment larger than the adapter reads is said as that, and not as a large answer.
+    let large = format!("{{\"schema\":1,\"x\":\"{}\"}}", "x".repeat(MAX_ANSWER));
+    let answers = vec![(name, whole.to_string()), (source, large)];
+    scene.door.says(Answer::Each(answers));
+    assert_eq!(
+        scene.gonk.item("my-app", "12").unwrap_err().said,
+        "A comment of this issue is larger than 2048 KiB, the most this adapter reads, so T3 \
+         cannot show it or the comments before it. Read them on gonk's page."
+    );
 }
 
 #[test]
@@ -710,6 +792,7 @@ fn a_comment_sent_without_an_answer_may_have_been_written() {
 fn guarded_item() -> Value {
     let mut row = item(12);
     row["claim"] = Value::Null;
+    row["omitted"] = json!([]);
     row["digest"] = json!(format!("sha256:{}", "a".repeat(64)));
     json!({"schema": 1, "ledger": "my-app", "item": row})
 }

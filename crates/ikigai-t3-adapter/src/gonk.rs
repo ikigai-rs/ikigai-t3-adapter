@@ -1,7 +1,7 @@
 //! What the adapter reads and writes through gonk, as traits, so the door and the
 //! schema are tested without one.
 
-use crate::items::{Ask, Claim, Item, Page};
+use crate::items::{Ask, Claim, CommentPage, Item, Page};
 use crate::text::brief;
 
 /// A ledger the adapter may read, with the short code T3 shows for it. T3 calls this a team.
@@ -301,9 +301,23 @@ pub trait Items: Send + Sync + 'static {
 
     fn page(&self, ask: &Ask) -> Result<Page, GonkError>;
 
-    /// The whole item, with its text and every comment. `id` is its number or the last part of its
+    /// The whole item, with its text and its comments. `id` is its number or the last part of its
     /// IRI. `None` is gonk's word that there is no such item, and never a read that failed.
+    ///
+    /// A gonk with comment pages gives only the newest page of comments, and says in
+    /// [`Item::comments_total`] and [`Item::older`] that there are more. An older gonk gives every
+    /// comment.
     fn item(&self, ledger: &str, id: &str) -> Result<Option<Item>, GonkError>;
+
+    /// At most `limit` comments of the item `item` (its IRI), older than the comment `before`
+    /// (its IRI), from a gonk with comment pages.
+    fn comments(
+        &self,
+        ledger: &str,
+        item: &str,
+        before: &str,
+        limit: usize,
+    ) -> Result<CommentPage, GonkError>;
 }
 
 /// gonk's own list of ledgers, before any has a code.

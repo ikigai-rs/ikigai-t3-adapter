@@ -20,7 +20,7 @@ use crate::gonk::{
     may_have_been_written, state_change, Action, Comments, GonkError, GonkState, Inventory, Items,
     State, Unwritten,
 };
-use crate::items::{Ask, Item, Page, Sort, Status, MAX_NUMBER};
+use crate::items::{Ask, Comment, CommentPage, Item, Page, Sort, Status, MAX_NUMBER};
 use crate::reads::MAX_READS;
 use crate::text::brief;
 
@@ -35,6 +35,18 @@ pub const READ_LIMIT: Duration = Duration::from_secs(10);
 /// The largest answer read. The longest list is of 500 items without their text, about 1 KiB each
 /// and more for one with many links. An item comes with all of its text and comments.
 pub const MAX_ANSWER: usize = 2 * 1024 * 1024;
+
+/// How many comments come with an item: those of T3's largest page and more, so that its next
+/// page is often read from them too.
+const FIRST_COMMENTS: usize = 100;
+
+/// The most comments gonk gives on one page.
+const MAX_COMMENTS: usize = 250;
+
+/// How many bytes of comments gonk puts on one page: half of [`MAX_ANSWER`], so that the item, the
+/// page's envelope and gonk's own count, which is of the comments as its JSON writes them, fit.
+/// Only a page of one comment larger than this passes it.
+const COMMENT_BYTES: usize = MAX_ANSWER / 2;
 
 /// How `ikigai-quic` says that the server's certificate is not the pinned one. It has no kind of
 /// its own; if the words change, the sentence is the general one.
@@ -213,6 +225,16 @@ impl QuicGonk {
     /// how long that is waited for. The thread keeps its place until its connection is closed, so
     /// reads that never end cannot pile up.
     fn source(&self, iri: String, args: Vec<Arg>, doing: Doing) -> Result<Answered, GonkError> {
+        self.connected(move |gonk, connection, until| {
+            gonk.ask(connection, &iri, args, until, doing)
+        })
+    }
+
+    /// Does `work` over one connection of its own, in one place and within one [`READ_LIMIT`].
+    fn connected<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&QuicGonk, &QuicResolver, Instant) -> Result<T, GonkError> + Send + 'static,
+    ) -> Result<T, GonkError> {
         let until = Instant::now() + self.limit;
         let place = loop {
             match Arc::clone(&self.places).try_acquire_owned() {
@@ -229,7 +251,7 @@ impl QuicGonk {
                 // Told before the connection is dropped, because closing it takes about 80 ms.
                 Ok(connection) => {
                     let connection = connection.with_call_timeout(Some(left(until)));
-                    let _ = tell.send(gonk.ask(&connection, &iri, args, until, doing));
+                    let _ = tell.send(work(&gonk, &connection, until));
                 }
                 Err(why) => {
                     let _ = tell.send(Err(why));
@@ -398,13 +420,29 @@ impl QuicGonk {
         until: Instant,
         doing: Doing,
     ) -> Result<Answered, GonkError> {
+        self.ask_or(connection, Verb::Source, iri, args, until, doing, |_| false)?
+            .map_err(|e| self.failed(&e, doing))
+    }
+
+    /// [`ask`](Self::ask), which gives back gonk's own refusal when `kept` holds for it.
+    #[allow(clippy::too_many_arguments)]
+    fn ask_or(
+        &self,
+        connection: &QuicResolver,
+        verb: Verb,
+        iri: &str,
+        args: Vec<Arg>,
+        until: Instant,
+        doing: Doing,
+        kept: fn(&Error) -> bool,
+    ) -> Result<Result<Answered, Error>, GonkError> {
         let iri = Iri::parse(iri).map_err(|e| self.answered(&e))?;
         let format = match doing {
             Doing::Labels => "application/sparql-results+json",
             _ => "application/json",
         };
-        let mut request = Request::new(Verb::Source, iri)
-            .with_arg("as", ArgRef::Inline(format.as_bytes().to_vec()));
+        let mut request =
+            Request::new(verb, iri).with_arg("as", ArgRef::Inline(format.as_bytes().to_vec()));
         for (name, value) in args {
             request = request.with_arg(name, ArgRef::Inline(value.into_bytes()));
         }
@@ -414,17 +452,26 @@ impl QuicGonk {
             connection.issue_streamed(request, &Capability::root(), &Default::default(), None);
         let mut answer = match answer {
             Ok(answer) => answer,
-            Err(Error::NotFound(_)) => return Ok(Answered::Nothing),
+            Err(Error::NotFound(_)) => return Ok(Ok(Answered::Nothing)),
+            Err(e) if kept(&e) => return Ok(Err(e)),
             Err(e) => return Err(self.failed(&e, doing)),
         };
         let mut bytes = Vec::new();
         let mut part = vec![0; 64 * 1024];
         loop {
             match answer.read(&mut part) {
-                Ok(0) => return Ok(Answered::Json(bytes)),
+                Ok(0) => return Ok(Ok(Answered::Json(bytes))),
                 Ok(length) => bytes.extend_from_slice(&part[..length]),
                 Err(e) if e.kind() == ErrorKind::TimedOut => return Err(self.silent()),
                 Err(e) => return Err(self.lost(&e, doing)),
+            }
+            if bytes.len() > MAX_ANSWER && doing == Doing::Comments {
+                // A page always holds one comment whole, and is otherwise at most COMMENT_BYTES.
+                return Err(GonkError::new(format!(
+                    "A comment of this issue is larger than {} KiB, the most this adapter reads, \
+                     so T3 cannot show it or the comments before it. Read them on gonk's page.",
+                    MAX_ANSWER / 1024
+                )));
             }
             if bytes.len() > MAX_ANSWER {
                 // Dropping the answer tells gonk to stop sending it.
@@ -560,12 +607,13 @@ impl QuicGonk {
 }
 
 /// What a read is for, in the words of the sentence that says it failed.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Doing {
     Ledgers,
     Labels,
     Items,
     Item,
+    Comments,
 }
 
 impl Doing {
@@ -575,6 +623,7 @@ impl Doing {
             Doing::Labels => "list the labels",
             Doing::Items => "list these items",
             Doing::Item => "read this issue",
+            Doing::Comments => "read this issue's comments",
         }
     }
 
@@ -582,7 +631,7 @@ impl Doing {
     fn narrower(self) -> &'static str {
         match self {
             Doing::Items => ", or choose a narrower filter",
-            Doing::Ledgers | Doing::Labels | Doing::Item => "",
+            Doing::Ledgers | Doing::Labels | Doing::Item | Doing::Comments => "",
         }
     }
 }
@@ -644,6 +693,35 @@ struct Unreadable {
 struct ItemDocument {
     ledger: String,
     item: Item,
+}
+
+/// A resource's contract, its Meta in JSON, as much of it as says which inputs a read takes.
+#[derive(Deserialize)]
+struct Contract {
+    actions: Vec<ContractAction>,
+}
+
+#[derive(Deserialize)]
+struct ContractAction {
+    verb: String,
+    #[serde(default)]
+    inputs: Vec<ContractInput>,
+}
+
+#[derive(Deserialize)]
+struct ContractInput {
+    name: String,
+}
+
+/// One page of an item's comments (ikigai-ledger 0.28.6, `comment`'s Source).
+#[derive(Deserialize)]
+struct CommentPageDocument {
+    ledger: String,
+    item: String,
+    total: usize,
+    /// The newest first.
+    comments: Vec<Comment>,
+    next: Option<String>,
 }
 
 /// Every document of gonk's says its version, and that is read before the rest.
@@ -754,18 +832,149 @@ impl Items for QuicGonk {
     }
 
     fn item(&self, ledger: &str, id: &str) -> Result<Option<Item>, GonkError> {
-        let what = format!("gonk's item in `{ledger}`");
         let iri = format!("urn:iki:ledger:{ledger}:item:{id}");
-        let Answered::Json(json) = self.source(iri, Vec::new(), Doing::Item)? else {
+        let ledger = ledger.to_owned();
+        self.connected(move |gonk, connection, until| {
+            gonk.read_item(connection, &ledger, &iri, until)
+        })
+    }
+
+    fn comments(
+        &self,
+        ledger: &str,
+        item: &str,
+        before: &str,
+        limit: usize,
+    ) -> Result<CommentPage, GonkError> {
+        let (ledger, item, before) = (ledger.to_owned(), item.to_owned(), before.to_owned());
+        self.connected(move |gonk, connection, until| {
+            gonk.comment_page(connection, &ledger, &item, Some(before), limit, until)
+        })
+    }
+}
+
+impl QuicGonk {
+    /// The item without its comments, then the newest page of them, over one connection. A gonk
+    /// older than comment pages (ikigai-ledger 0.28.6) refuses `comments` by name, and is asked
+    /// again for the whole item, as before.
+    fn read_item(
+        &self,
+        connection: &QuicResolver,
+        ledger: &str,
+        iri: &str,
+        until: Instant,
+    ) -> Result<Option<Item>, GonkError> {
+        let what = format!("gonk's item in `{ledger}`");
+        let answer = if self.pages_comments(connection, iri, until) {
+            let without = vec![("comments", "none".to_string())];
+            let source = Verb::Source;
+            let answer = self.ask_or(
+                connection,
+                source,
+                iri,
+                without,
+                until,
+                Doing::Item,
+                refuses_comments,
+            )?;
+            match answer {
+                Ok(answer) => answer,
+                Err(_) => self.ask(connection, iri, Vec::new(), until, Doing::Item)?,
+            }
+        } else {
+            self.ask(connection, iri, Vec::new(), until, Doing::Item)?
+        };
+        let Answered::Json(json) = answer else {
             return Ok(None);
         };
         let answer: ItemDocument = document(&what, &json)?;
         if answer.ledger != ledger {
             return Err(unreadable(&what, "it is of another ledger"));
         }
-        belongs(&answer.item, ledger).map_err(|why| unreadable(&what, why))?;
-        Ok(Some(answer.item))
+        let mut item = answer.item;
+        belongs(&item, ledger).map_err(|why| unreadable(&what, why))?;
+        if item.omits("comments") {
+            let page =
+                self.comment_page(connection, ledger, &item.iri, None, FIRST_COMMENTS, until)?;
+            item.omitted.retain(|part| part != "comments");
+            item.comments = page.comments;
+            item.comments_total = Some(page.total);
+            item.older = page.next;
+        }
+        Ok(Some(item))
     }
+
+    /// Whether the item's contract (its Meta) takes `comments` on a read, asked once for this
+    /// connection. Every item of a gonk has the same contract, so this asks it of the release.
+    /// Anything but a contract that names it is an older gonk, which is then asked for the whole
+    /// item, as before.
+    fn pages_comments(&self, connection: &QuicResolver, iri: &str, until: Instant) -> bool {
+        let meta = self.ask_or(
+            connection,
+            Verb::Meta,
+            iri,
+            Vec::new(),
+            until,
+            Doing::Item,
+            |_| true,
+        );
+        let Ok(Ok(Answered::Json(json))) = meta else {
+            return false;
+        };
+        let Ok(contract) = serde_json::from_slice::<Contract>(&json) else {
+            return false;
+        };
+        contract.actions.iter().any(|action| {
+            action.verb == "Source" && action.inputs.iter().any(|input| input.name == "comments")
+        })
+    }
+
+    /// One page of an item's comments, newest first in gonk's answer and oldest first here.
+    fn comment_page(
+        &self,
+        connection: &QuicResolver,
+        ledger: &str,
+        item: &str,
+        before: Option<String>,
+        limit: usize,
+        until: Instant,
+    ) -> Result<CommentPage, GonkError> {
+        let what = format!("gonk's comments in `{ledger}`");
+        let mut args = vec![
+            ("item", item.to_string()),
+            ("limit", limit.clamp(1, MAX_COMMENTS).to_string()),
+            ("max-bytes", COMMENT_BYTES.to_string()),
+        ];
+        if let Some(before) = before {
+            args.push(("before", before));
+        }
+        let source = format!("urn:iki:ledger:{ledger}:comment");
+        let Answered::Json(json) = self.ask(connection, &source, args, until, Doing::Comments)?
+        else {
+            return Err(GonkError::new(
+                "gonk has no such issue now. Load the issue again.",
+            ));
+        };
+        let page: CommentPageDocument = document(&what, &json)?;
+        if page.ledger != ledger || page.item != item {
+            return Err(unreadable(&what, "they are of another item"));
+        }
+        if page.comments.len() > limit.max(1) || page.comments.len() > page.total {
+            return Err(unreadable(&what, "it is not the page that was asked for"));
+        }
+        let mut comments = page.comments;
+        comments.reverse();
+        Ok(CommentPage {
+            comments,
+            total: page.total,
+            next: page.next,
+        })
+    }
+}
+
+/// How an older gonk refuses `comments=none` on an item: by the argument's name.
+fn refuses_comments(e: &Error) -> bool {
+    matches!(e, Error::InvalidArgument { name, .. } if name == "comments")
 }
 
 impl Comments for QuicGonk {

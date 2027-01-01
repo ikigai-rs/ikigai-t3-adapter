@@ -14,27 +14,40 @@ jobs:
   real-gonk:
     name: real gonk (macOS)
     runs-on: macos-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     permissions:
       contents: read
     env:
-      ASSET: ikigai-gonk-ledger-v0.28.2-aarch64-apple-darwin.tar.gz
-      URL: https://github.com/ikigai-rs/ikigai-gonk/releases/download/ledger-v0.28.2
-      # Written down here, so that a changed download fails and is not run.
-      SHA256: 7b58815cf101a9c7ecf0a2e65ca5ffab44733334169c91e15fa2e281937c7b25
+      RELEASES: https://github.com/ikigai-rs/ikigai-gonk/releases/download
+      # Each release with its digest, written down here so that a changed download fails and is not
+      # run. ledger-v0.28.2 is the oldest gonk kept working: it sends an item whole, with every
+      # comment. ledger-v0.28.6 is the first with comment pages. Both run in this one job because
+      # branch protection asks for it by name.
+      GONKS: |
+        ledger-v0.28.2 7b58815cf101a9c7ecf0a2e65ca5ffab44733334169c91e15fa2e281937c7b25
+        ledger-v0.28.6 29d8fe1a5d187fa28a492a1bd9af087ac88dea1a6cbf57cadf3b4f84b442de3d
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - name: Download gonk and check its digest
+      - name: Download each gonk and check its digest
         run: |
           set -euo pipefail
-          mkdir "$RUNNER_TEMP/gonk"
-          cd "$RUNNER_TEMP/gonk"
-          curl --fail --location --silent --show-error --retry 3 --output "$ASSET" "$URL/$ASSET"
-          echo "$SHA256  $ASSET" | shasum -a 256 --check
-          tar -xzf "$ASSET" ikigai-gonk
-          echo "REAL_GONK=$PWD/ikigai-gonk" >> "$GITHUB_ENV"
-      - name: The real-gonk test
-        run: cargo test --locked --test real_gonk -- --ignored
+          while read -r release digest; do
+            [ -n "$release" ] || continue
+            asset="ikigai-gonk-$release-aarch64-apple-darwin.tar.gz"
+            mkdir -p "$RUNNER_TEMP/gonk/$release"
+            cd "$RUNNER_TEMP/gonk/$release"
+            curl --fail --location --silent --show-error --retry 3 --output "$asset" "$RELEASES/$release/$asset"
+            echo "$digest  $asset" | shasum -a 256 --check
+            tar -xzf "$asset" ikigai-gonk
+          done <<< "$GONKS"
+      - name: The real-gonk test, against each
+        run: |
+          set -euo pipefail
+          while read -r release digest; do
+            [ -n "$release" ] || continue
+            echo "== $release"
+            REAL_GONK="$RUNNER_TEMP/gonk/$release/ikigai-gonk" cargo test --locked --test real_gonk -- --ignored < /dev/null
+          done <<< "$GONKS"
