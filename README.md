@@ -39,8 +39,9 @@ under the adapter's certificate. Nobody has run it with `v0.1.18` yet. These hav
 - a search by an item's number
 - a second page of a list
 - the order of comments past the newest 50
-- an issue with more than 2 MiB of comments, which opens only when gonk is `ledger-v0.28.6` or
-  later: an older gonk sends an item whole, and the adapter reads at most 2 MiB of one answer
+- an issue with more than 2 MiB of comments, which opens, and can be closed, reopened, claimed or
+  released, only when gonk is `ledger-v0.28.6` or later: an older gonk sends an item whole, and the
+  adapter reads at most 2 MiB of one answer
 - starting a thread from an item
 - using T3 with the keyboard alone
 - closing or reopening an item, claiming or releasing it, choosing Deferred, or the label list:
@@ -255,9 +256,12 @@ A close or reopen is recorded under this program's certificate, not the person a
 guard checks for changes since this program's read immediately before the write; it cannot check
 what the person saw on the screen earlier.
 
-If another person claims the item in the short moment between that read and the close, the close
-can still succeed and end that claim. gonk records a comment naming whose claim ended, and the item
-can be reopened.
+With gonk `ledger-v0.28.6` or later (ikigai-ledger 0.28.6), a close also sends the claim digest of
+that same read, so a claim somebody makes between the read and the close refuses the close. T3 then
+says who claimed the item and that nothing was closed, and the claim stays. With an older gonk there
+is no such guard: if another person claims the item in the short moment between that read and the
+close, the close can still succeed and end that claim. gonk records a comment naming whose claim
+ended, and the item can be reopened.
 
 Choose Done, Duplicate or Closed without work to close, and Open to reopen. Changing a closed
 item's reason is done on gonk's page; reopen an item before closing it for another reason. A write

@@ -881,6 +881,139 @@ fn a_change_between_read_and_write_refuses_the_old_digest() {
     assert!(scene.door.written()[0].contains(&format!("if_digest=sha256:{}", "a".repeat(64))));
 }
 
+/// A gonk whose close takes `if_claim_digest` (ikigai-ledger 0.28.6) gets the claim digest of the
+/// same read, and the read leaves the item's comments out.
+#[test]
+fn a_close_sends_the_claim_digest_read_where_gonk_takes_it() {
+    let mut read = guarded_item();
+    read["item"]["claim_digest"] = json!(format!("sha256:{}", "c".repeat(64)));
+    let scene = scene(Answer::Text(read.to_string()));
+    scene.door.claim_guard.store(true, Ordering::SeqCst);
+    let id = "urn:iki:ledger:my-app:item:01test12";
+    assert_eq!(
+        scene.gonk.set_state("my-app", id, State::Done, "robin"),
+        Ok(())
+    );
+    assert_eq!(
+        *scene.door.last.lock().unwrap(),
+        vec![
+            id.to_string(),
+            "as=application/json".to_string(),
+            "comments=none".to_string()
+        ]
+    );
+    assert_eq!(
+        written(&scene.door),
+        vec![vec![
+            "urn:iki:ledger:my-app:close".to_string(),
+            format!("if_claim_digest=sha256:{}", "c".repeat(64)),
+            format!("if_digest=sha256:{}", "a".repeat(64)),
+            format!("item={id}"),
+            "reason=done".to_string()
+        ]]
+    );
+    // A reopen and a claim are guarded as before: only close takes the claim digest.
+    let mut closed = read.clone();
+    closed["item"]["status"] = json!("closed");
+    closed["item"]["closed_reason"] = json!("done");
+    scene.door.says(Answer::Text(closed.to_string()));
+    assert_eq!(
+        scene.gonk.set_state("my-app", id, State::Open, "robin"),
+        Ok(())
+    );
+    assert_eq!(
+        written(&scene.door)[1],
+        vec![
+            "urn:iki:ledger:my-app:reopen".to_string(),
+            format!("if_digest=sha256:{}", "a".repeat(64)),
+            format!("item={id}"),
+        ]
+    );
+}
+
+/// gonk's refusal of the claim digest reaches the person as one sentence: who claimed the item,
+/// and that nothing was closed.
+#[test]
+fn a_claim_made_between_read_and_close_is_named_and_nothing_is_closed() {
+    let mut read = guarded_item();
+    read["item"]["claim_digest"] = json!(format!("sha256:{}", "c".repeat(64)));
+    let scene = scene(Answer::Text(read.to_string()));
+    scene.door.claim_guard.store(true, Ordering::SeqCst);
+    let id = "urn:iki:ledger:my-app:item:01test12";
+    let test = |write, expected: &str| {
+        *scene.door.write.lock().unwrap() = write;
+        let result = scene.gonk.set_state("my-app", id, State::Done, "robin");
+        let Err(Unwritten::Refused(why)) = result else {
+            panic!("{result:?}");
+        };
+        assert_eq!(why.said, expected);
+    };
+    test(
+        Write::Refuses(|| {
+            Error::Conflict(format!(
+                "#12 was not closed because the write expected claim digest sha256:{} and #12 is \
+                 now held by sam at epoch 3, so nothing was written — read #12 again and, if the \
+                 close is still wanted, retry with its new claim digest.",
+                "c".repeat(64)
+            ))
+        }),
+        "sam claimed this item just now, so nothing was closed.",
+    );
+    test(
+        Write::Refuses(|| {
+            Error::Conflict(
+                "#12 was not closed because the write expected claim digest sha256:0 and #12 is \
+                 now held by sam\u{1b}[31m, so nothing was written."
+                    .into(),
+            )
+        }),
+        "sam\\u{1b}[31m claimed this item just now, so nothing was closed.",
+    );
+    test(
+        Write::Refuses(|| {
+            Error::Conflict(
+                "#12 was not closed because the write expected digest sha256:1 and #12 is now \
+                 titled x, and #12 was not closed because the write expected claim digest \
+                 sha256:0 and #12 is now held by sam at epoch 1, so nothing was written."
+                    .into(),
+            )
+        }),
+        "sam claimed this item just now, so nothing was closed.",
+    );
+    test(
+        Write::Refuses(|| {
+            Error::Conflict(
+                "#12 was not closed because the write expected claim digest sha256:0 and #12 is \
+                 now handed back and awaits its dispatcher, so nothing was written."
+                    .into(),
+            )
+        }),
+        "This item was handed back to its dispatcher just now, so nothing was closed.",
+    );
+    test(
+        Write::Refuses(|| {
+            Error::Conflict(
+                "#12 was not closed because the write expected claim digest sha256:0 and nobody \
+                 holds #12 any more, so nothing was written."
+                    .into(),
+            )
+        }),
+        "Who holds this item changed just now, so nothing was closed. Load the issue again.",
+    );
+    assert_eq!(scene.door.written().len(), 5);
+}
+
+/// A gonk that gives no claim digest while its close takes one is not sent a close.
+#[test]
+fn a_close_without_a_claim_digest_to_send_is_not_sent() {
+    let scene = scene(Answer::Text(guarded_item().to_string()));
+    scene.door.claim_guard.store(true, Ordering::SeqCst);
+    let id = "urn:iki:ledger:my-app:item:01test12";
+    let result = scene.gonk.set_state("my-app", id, State::Done, "robin");
+    assert!(matches!(result, Err(Unwritten::NotSent(_))), "{result:?}");
+    assert!(scene.door.written().is_empty());
+}
+
 #[test]
 fn reopen_sends_only_item_and_the_read_digest() {
     let mut closed = guarded_item();

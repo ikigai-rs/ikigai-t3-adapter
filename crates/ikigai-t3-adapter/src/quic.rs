@@ -186,15 +186,17 @@ impl QuicGonk {
         self
     }
 
-    /// The one write `action` makes. A close and a reopen are guarded by the digest read; a claim
-    /// and a release by gonk's own check of the holder, which `from` makes on a release. Nothing
-    /// here sends `takeover` or `early`.
+    /// The one write `action` makes. A close and a reopen are guarded by the digest read; a close
+    /// also by the claim digest read when `guards_claim`, which is a gonk whose close takes it
+    /// (ikigai-ledger 0.28.6). A claim and a release are guarded by gonk's own check of the
+    /// holder, which `from` makes on a release. Nothing here sends `takeover` or `early`.
     fn state_request(
         &self,
         ledger: &str,
         item: &str,
         read: &Item,
         action: &Action,
+        guards_claim: bool,
     ) -> Result<Request, GonkError> {
         let (verb, endpoint) = match action {
             Action::Close(_) => (Verb::Sink, "close"),
@@ -207,6 +209,10 @@ impl QuicGonk {
         let arg = |value: &str| ArgRef::Inline(value.as_bytes().to_vec());
         let request = Request::new(verb, iri).with_arg("item", arg(item));
         Ok(match action {
+            Action::Close(reason) if guards_claim => request
+                .with_arg("if_digest", arg(digest_of(read)?))
+                .with_arg("if_claim_digest", arg(claim_digest_of(read)?))
+                .with_arg("reason", arg(reason)),
             Action::Close(reason) => request
                 .with_arg("if_digest", arg(digest_of(read)?))
                 .with_arg("reason", arg(reason)),
@@ -401,6 +407,7 @@ impl QuicGonk {
             Error::Conflict(message) if claiming && message.contains("is offered to") => "This item is offered to somebody waiting for it, so nothing was written. Its page on gonk says until when.".to_string(),
             Error::Conflict(message) if claiming && message.contains("closed") => "This item was closed, so nothing was written. Load the issue again.".to_string(),
             Error::Conflict(_) if claiming => changed.to_string(),
+            Error::Conflict(message) if message.contains("expected claim digest") => claim_changed(message),
             Error::Conflict(message) if message.contains("expected digest") => "The item changed, so nothing was written; load the issue again.".to_string(),
             Error::Conflict(message) if message.contains("close condition") => "The item's close condition did not hold, so nothing was written; check it on gonk's page.".to_string(),
             Error::Conflict(_) => "gonk refused the state change, so nothing was written. Check the adapter's log for its reason.".to_string(),
@@ -904,6 +911,66 @@ impl QuicGonk {
         Ok(Some(item))
     }
 
+    /// The item read immediately before a state change, without its comments where gonk can leave
+    /// them out (ikigai-ledger 0.28.6), so that an item with many comments can still be closed,
+    /// reopened, claimed or released. An older gonk is asked for the whole item, as before.
+    fn read_to_write(
+        &self,
+        connection: &QuicResolver,
+        iri: &str,
+        until: Instant,
+    ) -> Result<Answered, GonkError> {
+        if self.pages_comments(connection, iri, until) {
+            let without = vec![("comments", "none".to_string())];
+            let answer = self.ask_or(
+                connection,
+                Verb::Source,
+                iri,
+                without,
+                until,
+                Doing::Item,
+                refuses_comments,
+            )?;
+            if let Ok(answer) = answer {
+                return Ok(answer);
+            }
+        }
+        self.ask(connection, iri, Vec::new(), until, Doing::Item)
+    }
+
+    /// Whether `close`'s contract (its Meta) takes `if_claim_digest` (ikigai-ledger 0.28.6).
+    /// Anything but a contract that names it is an older gonk, whose close is sent as before.
+    fn closes_with_claim_digest(
+        &self,
+        connection: &QuicResolver,
+        ledger: &str,
+        until: Instant,
+    ) -> bool {
+        let iri = format!("urn:iki:ledger:{ledger}:close");
+        let meta = self.ask_or(
+            connection,
+            Verb::Meta,
+            &iri,
+            Vec::new(),
+            until,
+            Doing::Item,
+            |_| true,
+        );
+        let Ok(Ok(Answered::Json(json))) = meta else {
+            return false;
+        };
+        let Ok(contract) = serde_json::from_slice::<Contract>(&json) else {
+            return false;
+        };
+        contract.actions.iter().any(|action| {
+            action.verb == "Sink"
+                && action
+                    .inputs
+                    .iter()
+                    .any(|input| input.name == "if_claim_digest")
+        })
+    }
+
     /// Whether the item's contract (its Meta) takes `comments` on a read, asked once for this
     /// connection. Every item of a gonk has the same contract, so this asks it of the release.
     /// Anything but a contract that names it is an older gonk, which is then asked for the whole
@@ -972,6 +1039,32 @@ impl QuicGonk {
     }
 }
 
+/// gonk's refusal of a close whose claim digest no longer held (ikigai-ledger 0.28.6), as one
+/// sentence: who claimed the item, and that nothing was closed. gonk says who holds it as
+/// "is now held by NAME at epoch N" or "is now held by NAME, so nothing was written".
+pub fn claim_changed(message: &str) -> String {
+    let holder = message.split_once(" is now held by ").map(|(_, rest)| {
+        let end = [" at epoch ", ", so nothing was written"]
+            .iter()
+            .filter_map(|mark| rest.find(mark))
+            .min()
+            .unwrap_or(rest.len());
+        &rest[..end]
+    });
+    match holder {
+        Some(holder) if !holder.trim().is_empty() => format!(
+            "{} claimed this item just now, so nothing was closed.",
+            crate::text::brief(holder)
+        ),
+        _ if message.contains("awaits its dispatcher") => {
+            "This item was handed back to its dispatcher just now, so nothing was closed."
+                .to_string()
+        }
+        _ => "Who holds this item changed just now, so nothing was closed. Load the issue again."
+            .to_string(),
+    }
+}
+
 /// How an older gonk refuses `comments=none` on an item: by the argument's name.
 fn refuses_comments(e: &Error) -> bool {
     matches!(e, Error::InvalidArgument { name, .. } if name == "comments")
@@ -1021,7 +1114,7 @@ impl GonkState for QuicGonk {
                     .map_err(Unwritten::NotSent)?
                     .with_call_timeout(Some(left(until)));
                 let result = gonk
-                    .ask(&connection, &item, Vec::new(), until, Doing::Item)
+                    .read_to_write(&connection, &item, until)
                     .map_err(Unwritten::NotSent)?;
                 let Answered::Json(json) = result else {
                     return Err(Unwritten::Refused(GonkError::new(
@@ -1041,8 +1134,10 @@ impl GonkState for QuicGonk {
                 let Some(action) = action else {
                     return Ok(());
                 };
+                let guards_claim = matches!(action, Action::Close(_))
+                    && gonk.closes_with_claim_digest(&connection, &ledger, until);
                 let request = gonk
-                    .state_request(&ledger, &item, &doc.item, &action)
+                    .state_request(&ledger, &item, &doc.item, &action, guards_claim)
                     .map_err(Unwritten::NotSent)?;
                 {
                     let mut sent = shared.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1078,6 +1173,13 @@ fn digest_of(item: &Item) -> Result<&str, GonkError> {
     item.digest
         .as_deref()
         .ok_or_else(|| unreadable("gonk's item", "it has no digest"))
+}
+
+/// The claim digest a close is guarded by, on a gonk whose close takes one.
+fn claim_digest_of(item: &Item) -> Result<&str, GonkError> {
+    item.claim_digest
+        .as_deref()
+        .ok_or_else(|| unreadable("gonk's item", "it has no claim digest"))
 }
 
 /// `items` in gonk's own terms (ikigai-ledger 0.28.1, `endpoints.rs`, `filter_inputs`). The text of
